@@ -27,20 +27,22 @@ import modal
 # editor.py e sons: na pasta "editor" ao lado deste arquivo (pacote de deploy) ou em <projeto>/sistema
 _AQUI = pathlib.Path(__file__).resolve().parent
 SISTEMA = _AQUI / "editor" if (_AQUI / "editor" / "editor.py").exists() else _AQUI.parent.parent / "sistema"
-MODELO_URL = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small-q5_1.bin"
 
 image = (
     modal.Image.debian_slim(python_version="3.12")
     .apt_install("ffmpeg", "fonts-dejavu-core", "fonts-noto-color-emoji", "fonts-inter", "curl")
-    .pip_install("pywhispercpp", "Pillow", "supabase>=2.4", "fastapi[standard]", "anthropic")
-    # modelo de voz baixado na montagem da imagem (não precisa subir 180 MB do seu PC)
-    .run_commands(f"mkdir -p /editor/modelos && curl -L --fail -o /editor/modelos/ggml-small-q5_1.bin {MODELO_URL}")
+    .pip_install("faster-whisper==1.2.1", "av==13.1.0", "requests", "numpy", "Pillow", "supabase>=2.4", "fastapi[standard]", "anthropic", "boto3")
+    # Whisper large-v3-turbo (português bem melhor que o small antigo), baixado na montagem da imagem
+    .run_commands("python -c \"from faster_whisper import WhisperModel as M; "
+                  "M('large-v3-turbo', device='cpu', compute_type='int8', download_root='/modelos')\"")
     .add_local_file(str(SISTEMA / "editor.py"), "/editor/editor.py")
     .add_local_dir(str(SISTEMA / "sons"), "/editor/sons")
 )
 
 app = modal.App("editaja-worker", image=image)
 secret = modal.Secret.from_name("SUPABASE")  # secret criado no site do Modal com esse nome
+# Cloudflare R2 (vídeos brutos e editados): secret "R2" com R2_ACCOUNT_ID, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, R2_BUCKET
+segredos = [secret, modal.Secret.from_name("R2")]
 
 ETAPAS = ["upload", "transcricao", "cortes", "velocidade", "sons", "imagens", "render"]
 
@@ -54,6 +56,39 @@ def _editor_dir():
 def _db():
     from supabase import create_client
     return create_client(os.environ["SUPABASE_URL"], os.environ["SUPABASE_SERVICE_ROLE_KEY"])
+
+
+# ---------------------------------------------------------------- onde ficam os vídeos
+# Caminho no banco começando com "r2:" = arquivo no Cloudflare R2 (chave "<bucket>/<dono>/<id>/arquivo").
+# Sem "r2:" = vídeo antigo, no Supabase Storage. Vídeos editados novos vão para o R2 quando ele está configurado.
+R2_ATIVO = all(os.environ.get(k) for k in ("R2_ACCOUNT_ID", "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY", "R2_BUCKET"))
+
+
+def _r2():
+    import boto3
+    from botocore.config import Config
+    return boto3.client("s3", endpoint_url=f"https://{os.environ['R2_ACCOUNT_ID']}.r2.cloudflarestorage.com",
+                        aws_access_key_id=os.environ["R2_ACCESS_KEY_ID"], aws_secret_access_key=os.environ["R2_SECRET_ACCESS_KEY"],
+                        region_name="auto", config=Config(signature_version="s3v4", retries={"max_attempts": 6, "mode": "standard"}))
+
+
+def _baixar_video(db, bucket, caminho, destino):
+    """Baixa o vídeo para o disco (do R2 em partes, sem passar tudo pela memória; ou do Supabase)."""
+    if caminho.startswith("r2:"):
+        _r2().download_file(os.environ["R2_BUCKET"], f"{bucket}/{caminho[3:]}", destino)
+    else:
+        with open(destino, "wb") as f:
+            f.write(db.storage.from_(bucket).download(caminho))
+
+
+def _subir_video(db, bucket, caminho, arquivo):
+    """Envia o vídeo editado. Devolve o caminho para gravar no banco ("r2:..." quando foi para o R2)."""
+    if R2_ATIVO:
+        _r2().upload_file(arquivo, os.environ["R2_BUCKET"], f"{bucket}/{caminho}", ExtraArgs={"ContentType": "video/mp4"})
+        return "r2:" + caminho
+    with open(arquivo, "rb") as f:
+        db.storage.from_(bucket).upload(caminho, f.read(), {"content-type": "video/mp4", "upsert": "true"})
+    return caminho
 
 
 def _status(db, video_id, **campos):
@@ -70,7 +105,7 @@ def _etapa(db, video_id, nome):
 # 3 montagem, 6 render (progresso >= 96 = finalizando).
 FAIXAS = {"preparando": (0, 0, 6), "transcricao": (1, 6, 35), "cortes": (2, 35, 45), "montagem": (3, 45, 50),
           "render": (6, 50, 95), "finalizando": (6, 96, 99)}
-LIMITE_ARQUIVO_MB = float(os.environ.get("LIMITE_ARQUIVO_MB", "50"))   # limite por arquivo do Supabase Storage (grátis = 50)
+LIMITE_ARQUIVO_MB = float(os.environ.get("LIMITE_ARQUIVO_MB") or (4900 if R2_ATIVO else 50))   # por arquivo: R2 = 5 GB por envio simples; Supabase grátis = 50
 
 
 class _Andamento:
@@ -242,42 +277,98 @@ def _palavras_produto(produto):
     return out
 
 
-def _gatilhos_falados(palavras, frases, produto):
-    """Lista (t_bruto, rotulo, palavra) de cada gatilho falado, usando o tempo da PALAVRA (não da frase)."""
+# Categorias criadas pela pessoa (tabela categorias_imagem): lugar e tamanho escolhidos na tela de Produtos.
+LUGAR_CATEGORIA = {
+    "direita":  [{"x": 0.53, "y": 0.12, "angulo": 6}, {"x": 0.05, "y": 0.12, "angulo": -6}],
+    "esquerda": [{"x": 0.05, "y": 0.12, "angulo": -6}, {"x": 0.53, "y": 0.12, "angulo": 6}],
+    "centro":   [{"x": None, "y": 0.26, "angulo": -4}],   # x = centralizado pela largura
+}
+LARGURA_CATEGORIA = {"pequena": 0.32, "media": 0.42, "grande": 0.60}
+
+
+def _carregar_categorias(db, owner_id):
+    """Categorias de imagem personalizadas da conta. Cada uma: {id, nome, gatilhos[], lugar, tamanho, duracao, reserva}."""
+    try:
+        rows = db.table("categorias_imagem").select("*").eq("owner_id", owner_id).execute().data or []
+    except Exception as e:   # tabela ainda não criada (migration 013): segue só com as etiquetas fixas
+        print("categorias personalizadas indisponíveis:", e)
+        return []
+    out = []
+    for r in rows:
+        gat = [" ".join(_sem_acento(g).split()) for g in (r.get("gatilhos") or [])]
+        gat = [g for g in gat if g]
+        if gat:
+            out.append(dict(r, gatilhos=gat))
+    return out
+
+
+def _gatilhos_falados(palavras, frases, produto, categorias=()):
+    """Lista (t_bruto, rotulo, gatilho) de cada gatilho falado, usando o tempo da PALAVRA (não da frase).
+    Frases das categorias personalizadas têm prioridade e, entre todas, a frase mais longa ganha
+    (ex.: "compre aqui na loja oficial" chama a categoria "Oficial", e o "loja" de dentro dela não chama o Print)."""
     tokens = [(w["s"], _sem_acento(w.get("w", "")).strip()) for w in (palavras or []) if _sem_acento(w.get("w", "")).strip()]
     if not tokens:   # transcrição sem palavras: usa o começo de cada frase
         tokens = [(f["s"], _sem_acento(f["texto"]).strip()) for f in frases]
-    gat = {r: tuple(ws) for r, ws in GATILHOS.items()}
-    gat["produto"] = tuple(gat["produto"]) + tuple(_palavras_produto(produto))
-    achados = []
-    for i, (t, w) in enumerate(tokens):
-        janela = " ".join(x[1] for x in tokens[i:i + 3])
-        for rot, ws in gat.items():
-            for g in ws:
-                if (" " in g and janela.startswith(g)) or (" " not in g and (w == g or w.split()[:1] == [g])):
-                    achados.append((t, rot, g))
-                    break
-            else:
-                continue
-            break
+    # cada token pode ter mais de uma palavra (ex.: "olha so"): trabalha palavra a palavra
+    seq = []
+    for t, w in tokens:
+        for parte in w.split():
+            seq.append((t, parte))
+    cands = []   # (prioridade, n_palavras, rotulo, gatilho, lista de palavras)
+    for c in categorias or []:
+        for g in c["gatilhos"]:
+            cands.append((0, len(g.split()), c["id"], g, g.split()))
+    fixos = {r: tuple(ws) for r, ws in GATILHOS.items()}
+    fixos["produto"] = tuple(fixos["produto"]) + tuple(_palavras_produto(produto))
+    for rot, ws in fixos.items():
+        for g in ws:
+            cands.append((1, len(g.split()), rot, g, g.split()))
+    cands.sort(key=lambda x: (x[0], -x[1]))
+    achados, i = [], 0
+    while i < len(seq):
+        for _, n, rot, g, partes in cands:
+            if [w for _, w in seq[i:i + n]] == partes:
+                achados.append((seq[i][0], rot, g))
+                i += n
+                break
+        else:
+            i += 1
     return achados
 
 
-def _sugerir_imagens(trechos, palavras, frases, imagens, produto, vel):
-    """Sugere 1 imagem por gatilho falado (tempo no vídeo FINAL), no lugar padrão da etiqueta.
+def _sugerir_imagens(trechos, palavras, frases, imagens, produto, vel, categorias=()):
+    """Sugere 1 imagem por gatilho falado (tempo no vídeo FINAL), no lugar padrão da etiqueta/categoria.
     Cada item: {id, rotulo, imagem_id, path, arquivo, de, ate, x, y, largura, angulo, motivo}."""
     if not imagens:
         return []
+    cat = {c["id"]: c for c in categorias or []}
+
     def lista(rot):
         if imagens.get(rot):
             return imagens[rot]
+        if rot in cat:   # categoria sem imagem neste produto: usa a etiqueta reserva escolhida (ex.: Produto)
+            return lista(cat[rot]["reserva"]) if cat[rot].get("reserva") else []
         if rot == "produto":
             return imagens.get("original") or []
         if rot == "original":
             return imagens.get("produto") or []
         return []
+
+    def lugares(rot):
+        if rot in cat:
+            larg = LARGURA_CATEGORIA.get(cat[rot].get("tamanho"), 0.42)
+            ops = LUGAR_CATEGORIA.get(cat[rot].get("lugar"), LUGAR_CATEGORIA["direita"])
+            return [dict(l, x=round((1 - larg) / 2, 3) if l["x"] is None else l["x"]) for l in ops], larg
+        return LUGAR.get(rot, LUGAR["produto"]), LARGURA.get(rot, 0.42)
+
+    def duracao(rot):
+        try:
+            return max(0.5, min(8.0, float(cat[rot].get("duracao") or DURACAO_IMAGEM))) if rot in cat else DURACAO_IMAGEM
+        except (TypeError, ValueError):
+            return DURACAO_IMAGEM
+
     itens, usados, ultimo = [], {}, {}
-    for t, rot, g in _gatilhos_falados(palavras, frases, produto):
+    for t, rot, g in _gatilhos_falados(palavras, frases, produto, categorias):
         imgs = lista(rot)
         if not imgs:
             continue
@@ -291,7 +382,7 @@ def _sugerir_imagens(trechos, palavras, frases, imagens, produto, vel):
             continue
         k = usados.get(rot, 0); usados[rot] = k + 1; ultimo[rot] = de
         img = imgs[k % len(imgs)]
-        opcoes_lugar = LUGAR.get(rot, LUGAR["produto"])
+        opcoes_lugar, largura = lugares(rot)
         opcoes_lugar = opcoes_lugar[k % len(opcoes_lugar):] + opcoes_lugar[:k % len(opcoes_lugar)]
         ativas = [i for i in itens if i["ate"] > de]
         def ocupado(l):
@@ -300,17 +391,18 @@ def _sugerir_imagens(trechos, palavras, frases, imagens, produto, vel):
         for i in ocupado(lug):   # sem lugar livre: a imagem anterior sai quando a nova entra
             i["ate"] = round(de, 2)
         mm, ss = divmod(int(de), 60)
+        nome = f" ({cat[rot]['nome']})" if rot in cat else ""
         itens.append({"id": f"i{len(itens) + 1}", "rotulo": rot, "imagem_id": img["id"], "path": img["path"], "arquivo": img["arquivo"],
-                      "de": round(de, 2), "ate": round(de + DURACAO_IMAGEM, 2), "x": lug["x"], "y": lug["y"],
-                      "largura": LARGURA.get(rot, 0.42), "angulo": lug["angulo"],
-                      "motivo": f"Você falou “{g}” em {mm}:{ss:02d}"})
+                      "de": round(de, 2), "ate": round(de + duracao(rot), 2), "x": lug["x"], "y": lug["y"],
+                      "largura": largura, "angulo": lug["angulo"],
+                      "motivo": f"Você falou “{g}” em {mm}:{ss:02d}{nome}"})
     # imagens lado a lado (ex.: "falso, falso") ficam juntas até a última sair
     for a in itens:
         for b in itens:
             if a is not b and a["rotulo"] == b["rotulo"] == "falso" and 0 < b["de"] - a["de"] < 1.2:
                 a["ate"] = max(a["ate"], b["ate"])
     # uma imagem de "Produto" que não foi chamada por nenhuma fala: sugere logo depois do gancho (a pessoa pode tirar)
-    if lista("produto") and not any(i["rotulo"] in ("produto", "original") for i in itens):
+    if lista("produto") and not any(i["rotulo"] in ("produto", "original") or i["rotulo"] in cat for i in itens):
         t0 = next((f["s"] for f in frases[1:] if _tempo_final(trechos, f["s"] + 0.05, vel) is not None), None)
         de = _tempo_final(trechos, t0 + 0.05, vel) if t0 is not None else None
         if de is not None:
@@ -346,6 +438,7 @@ def _sobreposicoes(itens):
 PALAVRAS_CTA = ("link", "carrinho", "clica", "clique", "compra", "comenta", "garante", "corre", "segue", "bio",
                 "aproveita", "promoção", "promocao", "desconto", "cupom", "frete", "pega o seu", "pega a sua")
 PAUSA_ENTRE_TAKES = 1.3   # pausa (s) que separa duas tentativas/alternativas gravadas no mesmo bruto
+MAX_ALTERNATIVAS = int(os.environ.get("MAX_ALTERNATIVAS", "20"))   # teto de segurança de ganchos (e de CTAs) achados sozinhos
 
 
 def _casar_texto(frases, texto):
@@ -362,14 +455,43 @@ def _casar_texto(frases, texto):
     return faixa if melhor >= 0.45 else None
 
 
+CONECTIVOS_INICIO = ("e ", "e,", "então", "entao", "mas ", "porque", "aí", "ai ", "só que", "so que", "tipo",
+                     "inclusive", "além", "alem", "também", "tambem", "isso ", "por isso", "e aí", "e ai", "sem contar")
+PENDURADA_FIM = ("então", "entao", "e", "mas", "que", "porque", "aí", "ai", "pra", "para", "de", "o", "a", "no", "na",
+                 "com", "um", "uma", "do", "da", "esse", "essa", "dele", "dela", "seu", "sua")
+ABERTURAS = ("gente", "olha", "você", "voce", "vocês", "voces", "se você", "se voce", "para tudo", "pára tudo", "quer",
+             "sabe", "imagina", "socorro", "nossa", "menina", "mulher", "meninas", "atenção", "atencao", "cuidado",
+             "não compre", "nao compre", "corre", "achei", "olha só", "olha isso", "eu não", "eu nao", "chegou",
+             "finalmente", "pare", "pera", "uau", "que loucura", "eu precisava", "tá vendo", "ta vendo", "isso aqui",
+             "esse aqui", "essa aqui", "quem", "qual", "como")
+MAX_GANCHO_S = 25.0     # um gancho alternativo dura no máximo isso (antes 8 s: ganchos mais longos não eram achados)
+
+
+def _continua(texto_anterior, texto_seguinte, pausa):
+    """A fala seguinte é a CONTINUAÇÃO da anterior (não um take alternativo)?
+    - a anterior terminou pendurada ("... e esgota. Então", "... com") e a pausa não é enorme;
+    - ou a seguinte começa com conectivo ("E difícil de ele não gostar?") logo depois (< 1,6 s).
+    Antes, frase sem pontuação já colava na seguinte: em vídeo longo isso grudava os 5 ganchos num bloco só."""
+    ant = texto_anterior.strip().lower()
+    ultima = re.sub(r"[^\wà-ú]", "", ant.split()[-1]) if ant.split() else ""
+    if ultima in PENDURADA_FIM and pausa < 4.0:
+        return True
+    if not re.search(r"[.?!…]$", ant) and pausa < 1.8:
+        return True
+    return pausa < 1.6 and texto_seguinte.strip().lower().startswith(CONECTIVOS_INICIO)
+
+
 def _blocos(frases, pausa=PAUSA_ENTRE_TAKES):
-    """Junta frases separadas por pausas curtas. Cada bloco = um take falado de uma vez."""
+    """Junta frases separadas por pausas curtas, e frases que continuam a anterior. Cada bloco = um take completo."""
     out = []
     for f in frases:
-        if out and f["s"] - out[-1]["e"] < pausa:
-            out[-1]["e"] = f["e"]; out[-1]["texto"] += " " + f["texto"]
+        if out and (f["s"] - out[-1]["e"] < pausa or _continua(out[-1]["texto"], f["texto"], f["s"] - out[-1]["e"])):
+            t = f["texto"]
+            if not re.search(r"[.?!]$", out[-1]["texto"].strip()):
+                t = t[:1].lower() + t[1:]   # "... Então corre" e não "Então Corre"
+            out[-1]["e"] = f["e"]; out[-1]["texto"] += " " + t; out[-1]["n"] += 1
         else:
-            out.append({"s": f["s"], "e": f["e"], "texto": f["texto"]})
+            out.append({"s": f["s"], "e": f["e"], "texto": f["texto"], "n": 1})
     return out
 
 
@@ -383,58 +505,150 @@ def _sem_retakes(blocos):
     return [b for i, b in enumerate(blocos) if not (i + 1 < len(blocos) and _parecidos(b["texto"], blocos[i + 1]["texto"]))]
 
 
+def _tem_cta(texto):
+    t = texto.lower()
+    return any(w in t for w in PALAVRAS_CTA)
+
+
+def _rad(texto):
+    """Palavras com sentido do texto (sem acento, 5 primeiras letras)."""
+    import unicodedata
+    t = unicodedata.normalize("NFD", texto.lower())
+    t = "".join(c for c in t if unicodedata.category(c) != "Mn")
+    vazias = {"para", "pela", "pelo", "esse", "essa", "esses", "essas", "isso", "aqui", "voce", "voces", "muito", "muita",
+              "mais", "como", "quando", "porque", "entao", "tambem", "gente", "tipo", "assim", "agora", "tudo", "nada",
+              "coisa", "ainda", "estou", "esta", "estao", "minha", "meus", "minhas", "seus", "suas", "dele", "dela",
+              "tenho", "temos", "fazer", "sobre", "olha", "nossa", "aquele", "aquela", "eles", "elas", "mesmo", "mesma"}
+    return {w[:5] for w in re.findall(r"[a-z0-9]+", t) if len(w) >= 4 and w not in vazias}
+
+
+def _abre(texto):
+    t = texto.strip().lower()
+    return t.startswith(ABERTURAS) or t.rstrip().endswith("?")
+
+
+def _dividir_ctas(b, frases):
+    """Duas CTAs gravadas com pausa curta viram um bloco só ("...no carrinho laranja. Tem coisa que a gente nem
+    questiona... garante os seus"). Divide o bloco depois de cada frase que FECHA uma chamada, quando o resto
+    também tem chamada própria."""
+    fs = [f for f in frases if f["s"] >= b["s"] - 0.01 and f["e"] <= b["e"] + 0.01]
+    partes, cur = [], []
+    for k, f in enumerate(fs):
+        cur.append(f)
+        resto = fs[k + 1:]
+        if (_tem_cta(" ".join(x["texto"] for x in cur)) and resto and _tem_cta(" ".join(x["texto"] for x in resto))
+                and resto[0]["s"] - f["e"] >= 0.6 and not resto[0]["texto"].strip().lower().startswith(CONECTIVOS_INICIO)
+                and sum(len(x["texto"].split()) for x in resto) >= 8 and re.search(r"[.!?]$", f["texto"].strip())):
+            partes.append(cur); cur = []
+    if cur:
+        partes.append(cur)
+    return [{"s": p[0]["s"], "e": p[-1]["e"], "texto": " ".join(x["texto"] for x in p), "n": len(p)} for p in partes]
+
+
 def _heuristica_hooks_ctas(frases, duracao):
-    """Sem IA: ganchos = takes curtos no começo, separados por pausa longa, antes do corpo do vídeo;
-    CTAs = takes do final que têm palavra de chamada. Na dúvida, devolve no máximo 1 de cada (nada inventado)."""
+    """Sem IA. Jeito que as pessoas gravam: [gancho 1][gancho 2]...[corpo do vídeo][CTA 1][CTA 2]...
+    - takes = falas separadas por pausa longa (>= 1,3 s), sem colar frase só porque não tem pontuação;
+    - CTAs = takes do final com palavra de chamada (carrinho, link, garante...), divididas quando duas ficaram coladas;
+    - ganchos = takes do começo (até ~25 s cada) que REABREM o vídeo: parecidos com o 1º gancho (mesmo produto/
+      assunto) ou com cara de abertura (pergunta, "gente", "você", "olha"...). Para no primeiro take que CONTINUA a
+      fala (começa com "e/então/aí/inclusive..." ou não lembra o gancho) = começo do corpo.
+    Na dúvida, devolve 1 de cada (nada inventado)."""
     bl = _blocos(frases)
-    curta = lambda x: [dict(x)] if x and x["e"] - x["s"] <= 8.0 else []
+    curta = lambda x: [dict(x)] if x and x["e"] - x["s"] <= MAX_GANCHO_S else []
     if len(bl) < 2:
         return curta(frases[0]), []
-    hooks = []
-    for b in bl:
-        if b["s"] > duracao * 0.35 or b["e"] - b["s"] > 8.0:
+    # ---- CTAs (de trás para frente)
+    ctas, k = [], len(bl)
+    for i in range(len(bl) - 1, 0, -1):
+        b = bl[i]
+        if b["s"] < duracao * 0.5 or not _tem_cta(b["texto"]):
             break
-        hooks.append(b)
-    hooks = _sem_retakes(hooks)[:4]
-    if len(hooks) >= len(bl) - 1:          # sem corpo depois: não dá para afirmar que são ganchos alternativos
-        hooks = hooks[:1]
+        if b["e"] - b["s"] > 40.0:
+            # corpo e CTA colados (pausa curta): fica como CTA só o final, a partir da maior pausa dos últimos 30 s
+            fs = [f for f in frases if f["s"] >= max(b["s"], b["e"] - 30.0) - 0.01 and f["e"] <= b["e"] + 0.01]
+            cortes = [(fs[j]["s"] - fs[j - 1]["e"], j) for j in range(1, len(fs))]
+            if not cortes:
+                break
+            j = max(cortes)[1]
+            cauda = {"s": fs[j]["s"], "e": b["e"], "texto": " ".join(f["texto"] for f in fs[j:]), "n": len(fs) - j}
+            if _tem_cta(cauda["texto"]):
+                ctas[:0] = _dividir_ctas(cauda, frases)
+            break
+        ctas[:0] = _dividir_ctas(b, frases)
+        k = i
+    ctas = _sem_retakes(ctas)[:MAX_ALTERNATIVAS]
+    resto = bl[:k]                      # tudo antes das CTAs: ganchos + corpo
+    # ---- ganchos (do começo)
+    hooks = []
+    if resto:
+        h0 = resto[0]
+        hooks = [h0] if h0["e"] - h0["s"] <= MAX_GANCHO_S else []
+        assunto = set(_rad(h0["texto"]))      # palavras com sentido dos ganchos já achados
+        for b in resto[1:]:
+            if not hooks or b["s"] > duracao * 0.6 or b["e"] - b["s"] > MAX_GANCHO_S:
+                break
+            t = b["texto"].strip().lower()
+            if t.startswith(CONECTIVOS_INICIO):
+                break                   # continua a fala anterior: começou o corpo
+            rb = _rad(b["texto"])
+            parecido = len(rb & assunto) >= 2     # reabre o mesmo assunto (produto + ângulo do gancho)
+            if not (parecido or (_abre(b["texto"]) and rb & assunto)):
+                break
+            hooks.append(b); assunto |= rb
+        hooks = _sem_retakes(hooks)[:MAX_ALTERNATIVAS]
+        corpo = resto[len(hooks):] if hooks else resto
+        corpo_s = sum(b["e"] - b["s"] for b in corpo)
+        if len(hooks) > 1 and (not corpo or corpo_s < 2.5):
+            # sem corpo depois: não dá para afirmar que são ganchos alternativos (vídeo curto, frases seguidas)
+            hooks = hooks[:1]
+        if len(hooks) > 1 and len(hooks) >= len(resto) - 1 and corpo_s < 2 * max(h["e"] - h["s"] for h in hooks):
+            hooks = hooks[:1]
     if len(hooks) <= 1:                    # um gancho só: mostra a primeira frase falada (se curta), sem variações
         hooks = curta(hooks[0]) if hooks else curta(frases[0])
-    ctas = []
-    for b in reversed(bl):
-        if b["s"] < duracao * 0.6 or b in hooks or not any(w in b["texto"].lower() for w in PALAVRAS_CTA):
-            break
-        ctas.insert(0, b)
-    ctas = _sem_retakes(ctas)[:4]
+    for x in hooks + ctas:
+        x.pop("n", None)
     return hooks, ctas
 
 
 def _detectar_hooks_ctas(frases, duracao):
     """Marca ganchos (início) e CTAs (final) usando SÓ a transcrição do vídeo. Retorna (hooks, ctas, fonte).
-    Com ANTHROPIC_API_KEY o Claude lê a fala; sem chave, heurística por pausas/palavras.
-    Só devolve mais de 1 quando a pessoa realmente gravou alternativas."""
+    Com ANTHROPIC_API_KEY o Claude lê a fala (com as pausas, que mostram onde a pessoa recomeçou); sem chave,
+    heurística por pausas/assunto. Só devolve mais de 1 quando a pessoa realmente gravou alternativas."""
     if not frases:
         return [], [], "sem_fala"
     if os.environ.get("ANTHROPIC_API_KEY"):
         try:
             import anthropic
-            linhas = "\n".join(f"{i}: [{f['s']:.1f}-{f['e']:.1f}] {f['texto']}" for i, f in enumerate(frases))
+            linhas = []
+            for i, f in enumerate(frases):
+                pausa = f["s"] - frases[i - 1]["e"] if i else f["s"]
+                linhas.append((f"   [pausa {pausa:.1f}s]\n" if pausa >= 1.0 else "") + f"{i}: [{f['s']:.1f}-{f['e']:.1f}] {f['texto']}")
             msg = anthropic.Anthropic().messages.create(
-                model="claude-sonnet-5-5", max_tokens=1500,
+                model=os.environ.get("MODELO_IA", "claude-sonnet-5-5"), max_tokens=4000,
                 messages=[{"role": "user", "content":
-                    "Transcrição de um vídeo BRUTO de TikTok (sem edição), uma frase por linha (índice: [início-fim] texto).\n"
-                    "Às vezes a pessoa grava VÁRIOS GANCHOS ALTERNATIVOS no começo (frases diferentes para abrir o vídeo, "
-                    "das quais só uma vai ao ar) e/ou VÁRIAS CTAs ALTERNATIVAS no final (chamadas diferentes para fechar).\n"
-                    "Regras: use só índices desta transcrição; não invente nada. Tentativa repetida da MESMA frase (errou e "
-                    "refez) NÃO é alternativa: marque só a última. Se só existe um gancho, devolva só ele; o mesmo para a CTA. "
-                    "Frase do meio do vídeo não é gancho nem CTA. Se não houver CTA falada, lista vazia.\n"
-                    "Responda só JSON: {\"hooks\": [[i_ini, i_fim], ...], \"ctas\": [[i_ini, i_fim], ...]}\n\n" + linhas}])
+                    f"Transcrição de um vídeo BRUTO de TikTok Shop ({duracao:.0f} s, sem edição), uma frase por linha "
+                    "(índice: [início-fim] texto). As pausas longas aparecem como [pausa Xs].\n"
+                    "Quase sempre a pessoa grava assim: VÁRIOS GANCHOS ALTERNATIVOS no começo (aberturas diferentes, "
+                    "cada uma com 1 a 4 frases, separadas por pausa; só uma vai ao ar), depois o CORPO (uma fala "
+                    "contínua mostrando o produto) e no fim VÁRIAS CTAs ALTERNATIVAS (chamadas diferentes para comprar, "
+                    "ex.: 'garante o seu no carrinho laranja').\n"
+                    "Em vídeo longo pode haver 5 ou mais ganchos e 5 ou mais CTAs: marque TODOS. Um gancho termina "
+                    "onde a pessoa para e recomeça a abertura com outras palavras; o corpo começa quando ela passa a "
+                    "explicar o produto sem recomeçar.\n"
+                    "Regras: use só índices desta transcrição; não invente nada. Tentativa errada/abandonada da MESMA "
+                    "ideia (errou, fez som, refez, mesmo com palavras diferentes) NÃO é alternativa: marque só a última. "
+                    "Gancho ou CTA pode ocupar várias frases seguidas: devolva o intervalo [i_ini, i_fim]. Frase do "
+                    "corpo não é gancho nem CTA. Se não houver CTA falada, lista vazia.\n"
+                    "Responda só JSON: {\"hooks\": [[i_ini, i_fim], ...], \"ctas\": [[i_ini, i_fim], ...]}\n\n"
+                    + "\n".join(linhas)}])
             txt = msg.content[0].text
             d = json.loads(txt[txt.index("{"): txt.rindex("}") + 1])
             ok = lambda x: isinstance(x, list) and len(x) == 2 and 0 <= int(x[0]) <= int(x[1]) < len(frases)
             faixa = lambda a, b: {"texto": " ".join(f["texto"] for f in frases[a:b + 1]), "s": frases[a]["s"], "e": frases[b]["e"]}
-            return ([faixa(int(x[0]), int(x[1])) for x in d.get("hooks", []) if ok(x)][:6],
-                    [faixa(int(x[0]), int(x[1])) for x in d.get("ctas", []) if ok(x)][:6], "ia")
+            hooks = [faixa(int(x[0]), int(x[1])) for x in d.get("hooks", []) if ok(x)][:MAX_ALTERNATIVAS]
+            ctas = [faixa(int(x[0]), int(x[1])) for x in d.get("ctas", []) if ok(x)][:MAX_ALTERNATIVAS]
+            if hooks or ctas:
+                return hooks, ctas, "ia"
         except Exception as e:  # cai na heurística
             print("detecção por IA falhou:", e)
     h, c = _heuristica_hooks_ctas(frases, duracao)
@@ -465,14 +679,16 @@ def _dentro(trechos, s, e):
     return [dict(t, s=max(t["s"], s), e=min(t["e"], e)) for t in trechos if t["s"] < e and t["e"] > s]
 
 
-def _faixa(trechos, x, total):
-    """Trechos de um gancho/CTA. Se o plano tirou essa fala (achou que era repetição), usa a fala inteira
-    com folga no fim para não cortar a última sílaba."""
+def _faixa(trechos, x, total, removidos=()):
+    """Trechos de um gancho/CTA, do jeito que o plano cortou (sem respiros e SEM as tentativas erradas).
+    Se o plano não tem fala nessa faixa (gancho marcado à mão num lugar sem corte), usa a faixa inteira,
+    tirando o que o plano marcou como tentativa repetida e com folga no fim para não cortar a última sílaba."""
     s, e = max(0.0, x["s"] - FOLGA_INI), min(total, x["e"] + FOLGA_FIM)
     dentro = _dentro(trechos, s, e)
-    if sum(t["e"] - t["s"] for t in dentro) >= 0.5 * (x["e"] - x["s"]):
+    if dentro:
         return dentro
-    return [{"s": round(s, 3), "e": round(e, 3), "texto": x.get("texto", ""), "zoom": 1.0}]
+    inteira = [{"s": round(s, 3), "e": round(e, 3), "texto": x.get("texto", ""), "zoom": 1.0}]
+    return _subtrair(inteira, [(r["s"], r["e"]) for r in removidos or ()]) or inteira
 
 
 def _resolver(frases, lista):
@@ -500,33 +716,101 @@ def _combinacoes(plano, frases, comb, duracao, deteccao=None):
         return [(None, None, None, plano["trechos"])], hooks, ctas
     faixas = [(x["s"] - FOLGA_INI, x["e"] + FOLGA_FIM) for x in hooks + ctas]
     corpo = _subtrair(plano["trechos"], faixas)
+    hs, cs = list(enumerate(hooks)) or [(None, None)], list(enumerate(ctas)) or [(None, None)]
+    if _modo_combinacoes(comb, len(hs), len(cs)) == "pares":
+        # cada gancho e cada CTA aparecem pelo menos uma vez: 9 ganchos x 9 CTAs = 9 vídeos (G1+C1, G2+C2...)
+        n = max(len(hs), len(cs))
+        pares = [(hs[k % len(hs)], cs[k % len(cs)]) for k in range(n)]
+    else:   # todas as combinações: 9 x 9 = 81 vídeos
+        pares = [(a, b) for a in hs for b in cs]
     saida = []
-    for i, h in enumerate(hooks or [None]):
-        for j, c in enumerate(ctas or [None]):
-            tr = (_faixa(plano["trechos"], h, duracao) if h else []) + corpo + (_faixa(plano["trechos"], c, duracao) if c else [])
-            rot = " + ".join(x for x in (f"Gancho {i + 1}" if h and len(hooks) > 1 else "", f"CTA {j + 1}" if c and len(ctas) > 1 else "") if x)
-            saida.append((rot, i if h else None, j if c else None, tr))
+    for (i, h), (j, c) in pares:
+        rem = plano.get("removidos") or []
+        tr = (_faixa(plano["trechos"], h, duracao, rem) if h else []) + corpo + (_faixa(plano["trechos"], c, duracao, rem) if c else [])
+        rot = " + ".join(x for x in (f"Gancho {i + 1}" if h and len(hooks) > 1 else "", f"CTA {j + 1}" if c and len(ctas) > 1 else "") if x)
+        saida.append((rot, i, j, tr))
     return saida, hooks, ctas
 
 
-def _transcrever(db, v, bruto, editor):
-    """Transcreve uma vez só: guarda brutos/<dono>/<id>/transcricao.json e reaproveita (prévia de ganchos e edição)."""
+MAX_TODAS = int(os.environ.get("MAX_TODAS", "12"))   # até aqui, "automático" gera todas as combinações; acima, uma por gancho/CTA
+
+
+def _modo_combinacoes(comb, n_hooks, n_ctas):
+    """"todas" = cada gancho com cada CTA; "pares" = cada um aparece pelo menos uma vez.
+    A pessoa escolhe no envio; sem escolha, todas até MAX_TODAS vídeos e pares acima disso."""
+    modo = (comb or {}).get("modo")
+    if modo in ("todas", "pares"):
+        return modo
+    return "todas" if n_hooks * n_ctas <= MAX_TODAS else "pares"
+
+
+def _versoes_em_paralelo(db, v, combos, hooks, ctas, produto_id):
+    """Cria um vídeo filho para cada combinação extra (Gancho i + CTA j) e manda editar cada um na sua máquina.
+    Os filhos recebem os ganchos/CTAs JÁ marcados (com tempos), para escolherem exatamente a mesma combinação.
+    Devolve só a 1ª combinação (fica neste vídeo) ou None se não deu para criar os filhos (aí edita em sequência)."""
+    modo = _modo_combinacoes(v.get("combinacoes") or (v.get("opcoes") or {}).get("combinacoes"),
+                             max(1, len(hooks)), max(1, len(ctas)))
+    fixas = {"automatico": False, "modo": modo,
+             "hooks": [{"id": f"h{i + 1}", "texto": x["texto"], "s": x["s"], "e": x["e"]} for i, x in enumerate(hooks)],
+             "ctas": [{"id": f"c{i + 1}", "texto": x["texto"], "s": x["s"], "e": x["e"]} for i, x in enumerate(ctas)]}
+    criados = []
+    try:
+        _status(db, v["id"], combinacoes=fixas)
+        for rotulo, hi, ci, _tr in combos[1:]:
+            novo = {kk: v.get(kk) for kk in ("owner_id", "titulo", "produto", "headline", "opcoes", "bruto_path", "estilo_id")}
+            novo.update(titulo=f"{v['titulo']} · {rotulo}", origem_id=v["id"], produto_id=produto_id, combinacoes=fixas,
+                        hook_idx=hi, cta_idx=ci, variante=rotulo, status="editando", etapa=0, progresso=0, versao=1)
+            criados.append(db.table("videos").insert(novo).execute().data[0]["id"])
+        for cid in criados:
+            try:
+                editar.spawn(cid)
+            except Exception as e:   # o vigia pega da fila no próximo minuto
+                print("versão não iniciada agora:", cid, e)
+                _status(db, cid, status="fila")
+        return combos[:1]
+    except Exception as e:
+        print("versões em paralelo falharam:", e)
+        return combos[:1] if criados else None   # alguma já foi criada: não duplica editando em sequência
+
+
+def _dicas_transcricao(db, v):
+    """Nomes que o Whisper precisa escrever certo: produto do vídeo (nome + palavras) e produtos da conta."""
+    dicas = []
+    try:
+        for p in db.table("produtos").select("nome, palavras").eq("owner_id", v["owner_id"]).limit(30).execute().data or []:
+            dicas += [p.get("nome") or ""] + list(p.get("palavras") or [])
+    except Exception as e:
+        print("produtos indisponíveis para a transcrição:", e)
+    vistos, out = set(), []
+    for d in dicas:
+        d = " ".join(str(d).split())
+        if 3 <= len(d) <= 40 and d.lower() not in vistos:
+            vistos.add(d.lower()); out.append(d)
+    return out[:40]
+
+
+def _transcrever(db, v, bruto, editor, completa=False):
+    """Transcreve uma vez só: guarda brutos/<dono>/<id>/transcricao-v3.json e reaproveita (prévia de ganchos e edição).
+    Devolve as frases LIMPAS (sem as tentativas erradas), as mesmas que o plano de cortes usa.
+    completa=True devolve (frases_limpas, palavras_mantidas, transcricao_inteira)."""
     tr_path = editor.paths(bruto)[0]
-    cache = str(pathlib.PurePosixPath(v["bruto_path"]).parent / "transcricao.json")
+    cache = str(pathlib.PurePosixPath(v["bruto_path"].removeprefix("r2:")).parent / "transcricao-v3.json")   # fica no Supabase (pequeno)
     try:
         with open(tr_path, "wb") as f:
             f.write(db.storage.from_("brutos").download(cache))
     except Exception:
-        editor.transcribe(bruto)
+        editor.transcribe(bruto, dicas=_dicas_transcricao(db, v))
         try:
             with open(tr_path, "rb") as f:
                 db.storage.from_("brutos").upload(cache, f.read(), {"content-type": "application/json", "upsert": "true"})
         except Exception as e:
             print("transcrição não guardada:", e)
-    return (json.load(open(tr_path)).get("frases") or []) if os.path.exists(tr_path) else []
+    tr = json.load(open(tr_path)) if os.path.exists(tr_path) else {}
+    palavras, _removidos, frases = editor.limpar(tr)
+    return (frases, palavras, tr) if completa else frases
 
 
-@app.function(secrets=[secret], cpu=4.0, memory=4096, timeout=60 * 15)
+@app.function(secrets=segredos, cpu=4.0, memory=4096, timeout=60 * 15)
 def detectar_falas(video_id: str):
     """Prévia de "Hooks e CTAs": transcreve o bruto e marca os ganchos e CTAs que a pessoa FALOU (com tempos)."""
     import datetime
@@ -537,8 +821,7 @@ def detectar_falas(video_id: str):
     try:
         with tempfile.TemporaryDirectory() as tmp:
             bruto = os.path.join(tmp, "bruto" + (pathlib.Path(v["bruto_path"]).suffix or ".mp4"))
-            with open(bruto, "wb") as f:
-                f.write(db.storage.from_("brutos").download(v["bruto_path"]))
+            _baixar_video(db, "brutos", v["bruto_path"], bruto)
             frases = _transcrever(db, v, bruto, editor)
             hooks, ctas, fonte = _detectar_hooks_ctas(frases, editor.duration(bruto))
         r = lambda xs, p: [{"id": f"{p}{k + 1}", "texto": x["texto"].strip(), "s": round(x["s"], 2), "e": round(x["e"], 2)} for k, x in enumerate(xs)]
@@ -550,7 +833,7 @@ def detectar_falas(video_id: str):
     return det
 
 
-@app.function(secrets=[secret], cpu=4.0, memory=8192, timeout=60 * 45)
+@app.function(secrets=segredos, cpu=4.0, memory=8192, timeout=60 * 120)   # vídeos de 5 min com 7-9 versões
 def editar(video_id: str):
     db = _db()
     v = db.table("videos").select("*").eq("id", video_id).single().execute().data
@@ -584,19 +867,15 @@ def editar(video_id: str):
             and_.fase("preparando", esperado_s=max(5, mb / 15))
             ext = pathlib.Path(v["bruto_path"]).suffix or ".mp4"
             bruto = os.path.join(tmp, f"bruto{ext}")
-            with open(bruto, "wb") as f:
-                f.write(db.storage.from_("brutos").download(v["bruto_path"]))
+            _baixar_video(db, "brutos", v["bruto_path"], bruto)
             pasta_imgs = os.path.join(tmp, "imagens")
             imagens = _baixar_imagens_produto(db, produto_id, pasta_imgs)   # só as imagens DESTE produto
+            categorias = _carregar_categorias(db, v["owner_id"])            # categorias criadas pela pessoa (ex.: "Oficial")
             dur_bruto = editor.duration(bruto)
 
             and_.fase("transcricao", esperado_s=max(10, dur_bruto * 0.6))
-            frases = _transcrever(db, v, bruto, editor)
+            frases, palavras, _tr = _transcrever(db, v, bruto, editor, completa=True)   # sem as tentativas erradas
             tr_path, plano_path, saida_padrao = editor.paths(bruto)
-            try:
-                palavras = json.load(open(tr_path)).get("palavras") or []
-            except Exception:
-                palavras = []
 
             and_.fase("cortes", esperado_s=max(5, dur_bruto * 0.15))
             editor.plan(bruto)
@@ -639,6 +918,9 @@ def editar(video_id: str):
                 combos = combos[:1]   # as outras versões já existem: refaz só a deste vídeo
             if len(combos) > 1:
                 _status(db, video_id, variante=f"{len(combos)} combinações")
+                # cada versão extra vira um vídeo próprio e é editada AO MESMO TEMPO, cada uma na sua máquina
+                # (antes era uma depois da outra e 9 x 9 = 81 versões passavam do tempo máximo de 45 min)
+                combos = _versoes_em_paralelo(db, v, combos, ganchos, _ctas, produto_id) or combos
 
             and_.fase("montagem", esperado_s=5)
             run_original, versao_pc_original = editor.run, editor.versao_pc
@@ -647,7 +929,9 @@ def editar(video_id: str):
             for k, (rotulo, hi, ci, trechos) in enumerate(combos):
                 total = sum(t["e"] - t["s"] for t in trechos) / vel + 0.1   # duração esperada do vídeo final (s)
                 and_.fase("render", esperado_s=max(30, total * 6), de=50 + 45 * k / n, ate=50 + 45 * (k + 1) / n)
-                editor.run = _ffmpeg_com_progresso(run_original, total, and_.fracao)
+                # 1ª parte: trechos montados um a um (35%); 2ª: exportação final com título/imagens/sons (65%)
+                editor.progresso_trechos = lambda f: and_.fracao(0.35 * f)
+                editor.run = _ffmpeg_com_progresso(run_original, total, lambda f: and_.fracao(0.35 + 0.65 * f))
                 p = dict(plano, trechos=trechos)
                 if hl_auto and hi is not None and hi < len(ganchos):
                     p["titulo"] = dict(plano["titulo"], texto=_sem_ponto(ganchos[hi]["texto"]), ativo=True)
@@ -656,7 +940,7 @@ def editar(video_id: str):
                 if linha.get("imagens_ajustadas") and linha.get("imagens") is not None:
                     itens = _ajustadas(linha["imagens"], imagens)
                 else:
-                    itens = _sugerir_imagens(trechos, palavras, frases, imagens, produto, vel)
+                    itens = _sugerir_imagens(trechos, palavras, frases, imagens, produto, vel, categorias)
                 p["sobreposicoes"] = _sobreposicoes(itens)
                 json.dump(p, open(plano_path, "w"), ensure_ascii=False, indent=1)
                 saida = saida_padrao.replace(".mp4", f"_{k + 1}.mp4")
@@ -675,8 +959,7 @@ def editar(video_id: str):
                     alvo_id = db.table("videos").insert(novo).execute().data[0]["id"]
                 versao = v["versao"] if k == 0 else 1
                 destino = f"{v['owner_id']}/{alvo_id}/v{versao}.mp4"
-                with open(envio, "rb") as f:
-                    db.storage.from_("editados").upload(destino, f.read(), {"content-type": "video/mp4", "upsert": "true"})
+                destino = _subir_video(db, "editados", destino, envio)   # "r2:..." quando foi para o R2
                 extra = {"variante": rotulo, "hook_idx": hi, "cta_idx": ci} if rotulo else {}
                 # qual gancho este vídeo usou: alimenta o ranking "Em alta" (views por gancho e por época)
                 gtxt = (ganchos[hi]["texto"] if hi is not None and hi < len(ganchos) else None) or p["titulo"].get("texto") or (frases[0]["texto"] if frases else None)
@@ -742,7 +1025,7 @@ def _escrever_textos(db, v, produto, fala):
             "hashtags": tags[:6]}
 
 
-@app.function(secrets=[secret], timeout=120)
+@app.function(secrets=segredos, timeout=120)
 def escrever_roteiro(roteiro_id: str):
     """Roteiros (opcional): escreve o meio do vídeo com as palavras e as imagens do produto."""
     db = _db()
@@ -782,7 +1065,7 @@ def _frames(video, duracao, pasta, n=8):
     return out
 
 
-@app.function(secrets=[secret], cpu=4.0, memory=8192, timeout=60 * 20)
+@app.function(secrets=segredos, cpu=4.0, memory=8192, timeout=60 * 20)
 def analisar_referencia(referencia_id: str):
     """Registra tudo do vídeo de referência: fala, cortes, pausas, legendas (fonte, tamanho, cor, posição),
     headline, imagens e sons. Grava em referencias.analise e cria sugestões de regra para o estilo."""
@@ -842,7 +1125,7 @@ def analisar_referencia(referencia_id: str):
                                                            "tipo": "preferencia", "origem": r["nome"]}}}).execute()
 
 
-@app.function(secrets=[secret], cpu=0.25, memory=512, timeout=120, schedule=modal.Period(minutes=1))
+@app.function(secrets=segredos, cpu=0.25, memory=512, timeout=120, schedule=modal.Period(minutes=1))
 def vigiar():
     """A cada 1 min: avisa que o editor está ligado (tela Fila mostra "Ligado") e manda editar
     cada vídeo que estiver na fila, cada um na sua máquina. Funciona junto com o editor do PC:
@@ -868,7 +1151,7 @@ def vigiar():
     return len(fila)
 
 
-@app.function(secrets=[secret])
+@app.function(secrets=segredos)
 @modal.fastapi_endpoint(method="POST")
 def enfileirar(body: dict):
     """Chamado pelo app quando o upload termina ou quando o vídeo é recusado com comentário."""
@@ -882,7 +1165,7 @@ def enfileirar(body: dict):
     return {"ok": True}
 
 
-@app.function(secrets=[secret])
+@app.function(secrets=segredos)
 @modal.fastapi_endpoint(method="POST")
 def analisar(body: dict):
     """Chamado pelo app quando uma referência termina de subir."""
@@ -893,7 +1176,7 @@ def analisar(body: dict):
     return {"ok": True, "call_id": call.object_id}
 
 
-@app.function(secrets=[secret])
+@app.function(secrets=segredos)
 @modal.fastapi_endpoint(method="POST")
 def roteiro(body: dict):
     """Chamado pelo app quando um roteiro é salvo sem o meio escrito."""
