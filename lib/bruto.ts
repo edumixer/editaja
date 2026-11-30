@@ -11,7 +11,7 @@ import type { Video } from "./data";
 export const PRAZO_BRUTO_DIAS = 3;
 const DIA = 24 * 3600 * 1000;
 /** Vídeos enviados antes da autoexclusão existir contam os 3 dias a partir deste momento (ninguém perde bruto de surpresa). */
-export const INICIO_AUTOEXCLUSAO = Date.parse("2026-11-27T15:00:00Z");
+export const INICIO_AUTOEXCLUSAO = Date.parse("2026-11-30T12:00:00Z");
 
 type Extra = Video & { origemId?: string; brutoPath?: string; statusBanco?: string; opcoes?: Record<string, unknown>; editadoPath?: string };
 

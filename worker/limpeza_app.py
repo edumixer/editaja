@@ -23,7 +23,7 @@ import modal
 
 PRAZO_DIAS = int(os.environ.get("PRAZO_BRUTO_DIAS") or 3)
 # vídeos enviados antes da autoexclusão existir contam os 3 dias a partir daqui (igual ao site, lib/bruto.ts)
-INICIO = dt.datetime(2026, 11, 27, 15, 0, tzinfo=dt.timezone.utc)
+INICIO = dt.datetime(2026, 11, 30, 12, 0, tzinfo=dt.timezone.utc)
 USANDO = {"enviando", "fila", "editando", "recusado"}
 
 image = modal.Image.debian_slim(python_version="3.12").pip_install("supabase>=2.4", "boto3")
