@@ -12,3 +12,7 @@ __pycache__/
 *.pem
 *.key
 *.zip
+
+# gerados pelo next dev/build
+next-env.d.ts
+AGENTS.md
