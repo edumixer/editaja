@@ -455,19 +455,30 @@ def _casar_texto(frases, texto):
     return faixa if melhor >= 0.45 else None
 
 
-CONECTIVOS_INICIO = ("e ", "então", "entao", "que ", "mas ", "porque", "aí", "ai ", "só que", "so que", "tipo")
+CONECTIVOS_INICIO = ("e ", "e,", "então", "entao", "mas ", "porque", "aí", "ai ", "só que", "so que", "tipo",
+                     "inclusive", "além", "alem", "também", "tambem", "isso ", "por isso", "e aí", "e ai", "sem contar")
+PENDURADA_FIM = ("então", "entao", "e", "mas", "que", "porque", "aí", "ai", "pra", "para", "de", "o", "a", "no", "na",
+                 "com", "um", "uma", "do", "da", "esse", "essa", "dele", "dela", "seu", "sua")
+ABERTURAS = ("gente", "olha", "você", "voce", "vocês", "voces", "se você", "se voce", "para tudo", "pára tudo", "quer",
+             "sabe", "imagina", "socorro", "nossa", "menina", "mulher", "meninas", "atenção", "atencao", "cuidado",
+             "não compre", "nao compre", "corre", "achei", "olha só", "olha isso", "eu não", "eu nao", "chegou",
+             "finalmente", "pare", "pera", "uau", "que loucura", "eu precisava", "tá vendo", "ta vendo", "isso aqui",
+             "esse aqui", "essa aqui", "quem", "qual", "como")
+MAX_GANCHO_S = 25.0     # um gancho alternativo dura no máximo isso (antes 8 s: ganchos mais longos não eram achados)
 
 
 def _continua(texto_anterior, texto_seguinte, pausa):
     """A fala seguinte é a CONTINUAÇÃO da anterior (não um take alternativo)?
-    - a anterior terminou pendurada ("... e esgota. Então") ou sem pontuação de fim;
-    - ou a seguinte começa com conectivo ("E difícil de ele não gostar?") logo depois (< 4 s)."""
+    - a anterior terminou pendurada ("... e esgota. Então", "... com") e a pausa não é enorme;
+    - ou a seguinte começa com conectivo ("E difícil de ele não gostar?") logo depois (< 1,6 s).
+    Antes, frase sem pontuação já colava na seguinte: em vídeo longo isso grudava os 5 ganchos num bloco só."""
     ant = texto_anterior.strip().lower()
     ultima = re.sub(r"[^\wà-ú]", "", ant.split()[-1]) if ant.split() else ""
-    if ultima in ("então", "entao", "e", "mas", "que", "porque", "aí", "ai", "pra", "para", "de", "o", "a", "no", "na") \
-            or not re.search(r"[.?!]$", ant):
+    if ultima in PENDURADA_FIM and pausa < 4.0:
         return True
-    return pausa < 4.0 and texto_seguinte.strip().lower().startswith(CONECTIVOS_INICIO)
+    if not re.search(r"[.?!…]$", ant) and pausa < 1.8:
+        return True
+    return pausa < 1.6 and texto_seguinte.strip().lower().startswith(CONECTIVOS_INICIO)
 
 
 def _blocos(frases, pausa=PAUSA_ENTRE_TAKES):
@@ -478,9 +489,9 @@ def _blocos(frases, pausa=PAUSA_ENTRE_TAKES):
             t = f["texto"]
             if not re.search(r"[.?!]$", out[-1]["texto"].strip()):
                 t = t[:1].lower() + t[1:]   # "... Então corre" e não "Então Corre"
-            out[-1]["e"] = f["e"]; out[-1]["texto"] += " " + t
+            out[-1]["e"] = f["e"]; out[-1]["texto"] += " " + t; out[-1]["n"] += 1
         else:
-            out.append({"s": f["s"], "e": f["e"], "texto": f["texto"]})
+            out.append({"s": f["s"], "e": f["e"], "texto": f["texto"], "n": 1})
     return out
 
 
@@ -494,58 +505,150 @@ def _sem_retakes(blocos):
     return [b for i, b in enumerate(blocos) if not (i + 1 < len(blocos) and _parecidos(b["texto"], blocos[i + 1]["texto"]))]
 
 
+def _tem_cta(texto):
+    t = texto.lower()
+    return any(w in t for w in PALAVRAS_CTA)
+
+
+def _rad(texto):
+    """Palavras com sentido do texto (sem acento, 5 primeiras letras)."""
+    import unicodedata
+    t = unicodedata.normalize("NFD", texto.lower())
+    t = "".join(c for c in t if unicodedata.category(c) != "Mn")
+    vazias = {"para", "pela", "pelo", "esse", "essa", "esses", "essas", "isso", "aqui", "voce", "voces", "muito", "muita",
+              "mais", "como", "quando", "porque", "entao", "tambem", "gente", "tipo", "assim", "agora", "tudo", "nada",
+              "coisa", "ainda", "estou", "esta", "estao", "minha", "meus", "minhas", "seus", "suas", "dele", "dela",
+              "tenho", "temos", "fazer", "sobre", "olha", "nossa", "aquele", "aquela", "eles", "elas", "mesmo", "mesma"}
+    return {w[:5] for w in re.findall(r"[a-z0-9]+", t) if len(w) >= 4 and w not in vazias}
+
+
+def _abre(texto):
+    t = texto.strip().lower()
+    return t.startswith(ABERTURAS) or t.rstrip().endswith("?")
+
+
+def _dividir_ctas(b, frases):
+    """Duas CTAs gravadas com pausa curta viram um bloco só ("...no carrinho laranja. Tem coisa que a gente nem
+    questiona... garante os seus"). Divide o bloco depois de cada frase que FECHA uma chamada, quando o resto
+    também tem chamada própria."""
+    fs = [f for f in frases if f["s"] >= b["s"] - 0.01 and f["e"] <= b["e"] + 0.01]
+    partes, cur = [], []
+    for k, f in enumerate(fs):
+        cur.append(f)
+        resto = fs[k + 1:]
+        if (_tem_cta(" ".join(x["texto"] for x in cur)) and resto and _tem_cta(" ".join(x["texto"] for x in resto))
+                and resto[0]["s"] - f["e"] >= 0.6 and not resto[0]["texto"].strip().lower().startswith(CONECTIVOS_INICIO)
+                and sum(len(x["texto"].split()) for x in resto) >= 8 and re.search(r"[.!?]$", f["texto"].strip())):
+            partes.append(cur); cur = []
+    if cur:
+        partes.append(cur)
+    return [{"s": p[0]["s"], "e": p[-1]["e"], "texto": " ".join(x["texto"] for x in p), "n": len(p)} for p in partes]
+
+
 def _heuristica_hooks_ctas(frases, duracao):
-    """Sem IA: ganchos = takes curtos no começo, separados por pausa longa, antes do corpo do vídeo;
-    CTAs = takes do final que têm palavra de chamada. Na dúvida, devolve no máximo 1 de cada (nada inventado)."""
+    """Sem IA. Jeito que as pessoas gravam: [gancho 1][gancho 2]...[corpo do vídeo][CTA 1][CTA 2]...
+    - takes = falas separadas por pausa longa (>= 1,3 s), sem colar frase só porque não tem pontuação;
+    - CTAs = takes do final com palavra de chamada (carrinho, link, garante...), divididas quando duas ficaram coladas;
+    - ganchos = takes do começo (até ~25 s cada) que REABREM o vídeo: parecidos com o 1º gancho (mesmo produto/
+      assunto) ou com cara de abertura (pergunta, "gente", "você", "olha"...). Para no primeiro take que CONTINUA a
+      fala (começa com "e/então/aí/inclusive..." ou não lembra o gancho) = começo do corpo.
+    Na dúvida, devolve 1 de cada (nada inventado)."""
     bl = _blocos(frases)
-    curta = lambda x: [dict(x)] if x and x["e"] - x["s"] <= 8.0 else []
+    curta = lambda x: [dict(x)] if x and x["e"] - x["s"] <= MAX_GANCHO_S else []
     if len(bl) < 2:
         return curta(frases[0]), []
-    hooks = []
-    for b in bl:
-        if b["s"] > duracao * 0.35 or b["e"] - b["s"] > 8.0:
+    # ---- CTAs (de trás para frente)
+    ctas, k = [], len(bl)
+    for i in range(len(bl) - 1, 0, -1):
+        b = bl[i]
+        if b["s"] < duracao * 0.5 or not _tem_cta(b["texto"]):
             break
-        hooks.append(b)
-    hooks = _sem_retakes(hooks)[:MAX_ALTERNATIVAS]
-    if len(hooks) >= len(bl) - 1:          # sem corpo depois: não dá para afirmar que são ganchos alternativos
-        hooks = hooks[:1]
+        if b["e"] - b["s"] > 40.0:
+            # corpo e CTA colados (pausa curta): fica como CTA só o final, a partir da maior pausa dos últimos 30 s
+            fs = [f for f in frases if f["s"] >= max(b["s"], b["e"] - 30.0) - 0.01 and f["e"] <= b["e"] + 0.01]
+            cortes = [(fs[j]["s"] - fs[j - 1]["e"], j) for j in range(1, len(fs))]
+            if not cortes:
+                break
+            j = max(cortes)[1]
+            cauda = {"s": fs[j]["s"], "e": b["e"], "texto": " ".join(f["texto"] for f in fs[j:]), "n": len(fs) - j}
+            if _tem_cta(cauda["texto"]):
+                ctas[:0] = _dividir_ctas(cauda, frases)
+            break
+        ctas[:0] = _dividir_ctas(b, frases)
+        k = i
+    ctas = _sem_retakes(ctas)[:MAX_ALTERNATIVAS]
+    resto = bl[:k]                      # tudo antes das CTAs: ganchos + corpo
+    # ---- ganchos (do começo)
+    hooks = []
+    if resto:
+        h0 = resto[0]
+        hooks = [h0] if h0["e"] - h0["s"] <= MAX_GANCHO_S else []
+        assunto = set(_rad(h0["texto"]))      # palavras com sentido dos ganchos já achados
+        for b in resto[1:]:
+            if not hooks or b["s"] > duracao * 0.6 or b["e"] - b["s"] > MAX_GANCHO_S:
+                break
+            t = b["texto"].strip().lower()
+            if t.startswith(CONECTIVOS_INICIO):
+                break                   # continua a fala anterior: começou o corpo
+            rb = _rad(b["texto"])
+            parecido = len(rb & assunto) >= 2     # reabre o mesmo assunto (produto + ângulo do gancho)
+            if not (parecido or (_abre(b["texto"]) and rb & assunto)):
+                break
+            hooks.append(b); assunto |= rb
+        hooks = _sem_retakes(hooks)[:MAX_ALTERNATIVAS]
+        corpo = resto[len(hooks):] if hooks else resto
+        corpo_s = sum(b["e"] - b["s"] for b in corpo)
+        if len(hooks) > 1 and (not corpo or corpo_s < 2.5):
+            # sem corpo depois: não dá para afirmar que são ganchos alternativos (vídeo curto, frases seguidas)
+            hooks = hooks[:1]
+        if len(hooks) > 1 and len(hooks) >= len(resto) - 1 and corpo_s < 2 * max(h["e"] - h["s"] for h in hooks):
+            hooks = hooks[:1]
     if len(hooks) <= 1:                    # um gancho só: mostra a primeira frase falada (se curta), sem variações
         hooks = curta(hooks[0]) if hooks else curta(frases[0])
-    ctas = []
-    for b in reversed(bl):
-        if b["s"] < duracao * 0.6 or b in hooks or not any(w in b["texto"].lower() for w in PALAVRAS_CTA):
-            break
-        ctas.insert(0, b)
-    ctas = _sem_retakes(ctas)[:MAX_ALTERNATIVAS]
+    for x in hooks + ctas:
+        x.pop("n", None)
     return hooks, ctas
 
 
 def _detectar_hooks_ctas(frases, duracao):
     """Marca ganchos (início) e CTAs (final) usando SÓ a transcrição do vídeo. Retorna (hooks, ctas, fonte).
-    Com ANTHROPIC_API_KEY o Claude lê a fala; sem chave, heurística por pausas/palavras.
-    Só devolve mais de 1 quando a pessoa realmente gravou alternativas."""
+    Com ANTHROPIC_API_KEY o Claude lê a fala (com as pausas, que mostram onde a pessoa recomeçou); sem chave,
+    heurística por pausas/assunto. Só devolve mais de 1 quando a pessoa realmente gravou alternativas."""
     if not frases:
         return [], [], "sem_fala"
     if os.environ.get("ANTHROPIC_API_KEY"):
         try:
             import anthropic
-            linhas = "\n".join(f"{i}: [{f['s']:.1f}-{f['e']:.1f}] {f['texto']}" for i, f in enumerate(frases))
+            linhas = []
+            for i, f in enumerate(frases):
+                pausa = f["s"] - frases[i - 1]["e"] if i else f["s"]
+                linhas.append((f"   [pausa {pausa:.1f}s]\n" if pausa >= 1.0 else "") + f"{i}: [{f['s']:.1f}-{f['e']:.1f}] {f['texto']}")
             msg = anthropic.Anthropic().messages.create(
-                model="claude-sonnet-5-5", max_tokens=3000,
+                model=os.environ.get("MODELO_IA", "claude-sonnet-5-5"), max_tokens=4000,
                 messages=[{"role": "user", "content":
-                    "Transcrição de um vídeo BRUTO de TikTok (sem edição), uma frase por linha (índice: [início-fim] texto).\n"
-                    "Às vezes a pessoa grava VÁRIOS GANCHOS ALTERNATIVOS no começo (frases diferentes para abrir o vídeo, "
-                    "das quais só uma vai ao ar) e/ou VÁRIAS CTAs ALTERNATIVAS no final (chamadas diferentes para fechar).\n"
-                    "Regras: use só índices desta transcrição; não invente nada. Tentativa repetida da MESMA frase (errou e "
-                    "refez) NÃO é alternativa: marque só a última. Se só existe um gancho, devolva só ele; o mesmo para a CTA. "
-                    "Frase do meio do vídeo não é gancho nem CTA. Se não houver CTA falada, lista vazia.\n"
-                    "Responda só JSON: {\"hooks\": [[i_ini, i_fim], ...], \"ctas\": [[i_ini, i_fim], ...]}\n\n" + linhas}])
+                    f"Transcrição de um vídeo BRUTO de TikTok Shop ({duracao:.0f} s, sem edição), uma frase por linha "
+                    "(índice: [início-fim] texto). As pausas longas aparecem como [pausa Xs].\n"
+                    "Quase sempre a pessoa grava assim: VÁRIOS GANCHOS ALTERNATIVOS no começo (aberturas diferentes, "
+                    "cada uma com 1 a 4 frases, separadas por pausa; só uma vai ao ar), depois o CORPO (uma fala "
+                    "contínua mostrando o produto) e no fim VÁRIAS CTAs ALTERNATIVAS (chamadas diferentes para comprar, "
+                    "ex.: 'garante o seu no carrinho laranja').\n"
+                    "Em vídeo longo pode haver 5 ou mais ganchos e 5 ou mais CTAs: marque TODOS. Um gancho termina "
+                    "onde a pessoa para e recomeça a abertura com outras palavras; o corpo começa quando ela passa a "
+                    "explicar o produto sem recomeçar.\n"
+                    "Regras: use só índices desta transcrição; não invente nada. Tentativa errada/abandonada da MESMA "
+                    "ideia (errou, fez som, refez, mesmo com palavras diferentes) NÃO é alternativa: marque só a última. "
+                    "Gancho ou CTA pode ocupar várias frases seguidas: devolva o intervalo [i_ini, i_fim]. Frase do "
+                    "corpo não é gancho nem CTA. Se não houver CTA falada, lista vazia.\n"
+                    "Responda só JSON: {\"hooks\": [[i_ini, i_fim], ...], \"ctas\": [[i_ini, i_fim], ...]}\n\n"
+                    + "\n".join(linhas)}])
             txt = msg.content[0].text
             d = json.loads(txt[txt.index("{"): txt.rindex("}") + 1])
             ok = lambda x: isinstance(x, list) and len(x) == 2 and 0 <= int(x[0]) <= int(x[1]) < len(frases)
             faixa = lambda a, b: {"texto": " ".join(f["texto"] for f in frases[a:b + 1]), "s": frases[a]["s"], "e": frases[b]["e"]}
-            return ([faixa(int(x[0]), int(x[1])) for x in d.get("hooks", []) if ok(x)][:MAX_ALTERNATIVAS],
-                    [faixa(int(x[0]), int(x[1])) for x in d.get("ctas", []) if ok(x)][:MAX_ALTERNATIVAS], "ia")
+            hooks = [faixa(int(x[0]), int(x[1])) for x in d.get("hooks", []) if ok(x)][:MAX_ALTERNATIVAS]
+            ctas = [faixa(int(x[0]), int(x[1])) for x in d.get("ctas", []) if ok(x)][:MAX_ALTERNATIVAS]
+            if hooks or ctas:
+                return hooks, ctas, "ia"
         except Exception as e:  # cai na heurística
             print("detecção por IA falhou:", e)
     h, c = _heuristica_hooks_ctas(frases, duracao)
@@ -826,7 +929,9 @@ def editar(video_id: str):
             for k, (rotulo, hi, ci, trechos) in enumerate(combos):
                 total = sum(t["e"] - t["s"] for t in trechos) / vel + 0.1   # duração esperada do vídeo final (s)
                 and_.fase("render", esperado_s=max(30, total * 6), de=50 + 45 * k / n, ate=50 + 45 * (k + 1) / n)
-                editor.run = _ffmpeg_com_progresso(run_original, total, and_.fracao)
+                # 1ª parte: trechos montados um a um (35%); 2ª: exportação final com título/imagens/sons (65%)
+                editor.progresso_trechos = lambda f: and_.fracao(0.35 * f)
+                editor.run = _ffmpeg_com_progresso(run_original, total, lambda f: and_.fracao(0.35 + 0.65 * f))
                 p = dict(plano, trechos=trechos)
                 if hl_auto and hi is not None and hi < len(ganchos):
                     p["titulo"] = dict(plano["titulo"], texto=_sem_ponto(ganchos[hi]["texto"]), ativo=True)

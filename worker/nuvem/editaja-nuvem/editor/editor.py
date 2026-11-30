@@ -449,7 +449,50 @@ def _cobertura(ta, tb):
 def _sim(a, b):
     return difflib.SequenceMatcher(None, a, b).ratio() if a and b else 0.0
 
-def limpar_tentativas(words, janela=25.0):
+# palavras de enchimento / erro: quando aparecem no fim de uma fala, a pessoa abandonou a frase
+# (sem "aí"/"nossa"/"uau": "aí" é conectivo e "nossa" é reação de surpresa, que fica)
+ENCHIMENTO = {"bla", "blabla", "blablabla", "ahn", "ah", "eh", "hum", "hm", "hmm", "uhm", "aff",
+              "putz", "pera", "perai", "errei", "droga", "opa", "ops", "aiai"}
+ENCHIMENTO_FORTE = ENCHIMENTO - {"ah", "opa"}   # sozinhas numa fala: só som/erro
+# palavras que deixam a frase "pendurada" (a pessoa parou no meio)
+PENDURADAS = {"e", "de", "do", "da", "que", "o", "a", "os", "as", "um", "uma", "pra", "para", "com", "no", "na",
+              "dele", "dela", "mas", "porque", "se", "seu", "sua", "meu", "minha", "esse", "essa", "nao", "muito", "mais"}
+VAZIAS = set("""a o as os um uma uns umas de da do das dos e em no na nos nas pra pro para por pelo pela que com
+se eu tu voce voces vc ele ela eles elas isso esse essa esses essas este esta isto aqui ali la ta to e ja so mais
+muito muita bem tem ter ser foi era vai vou me te lhe meu minha seu sua seus suas nao sim gente entao mas como
+quando onde porque pois tambem ate ou ai tipo assim ne olha bom entao agora tudo nada coisa""".split())
+
+
+def _radicais(toks):
+    """Palavras com sentido, reduzidas ao começo (5 letras): "presente/presentear/presentaço" contam juntas."""
+    return {t[:5] for t in _exp(toks) if len(t) >= 2 and t not in VAZIAS and t not in ENCHIMENTO}
+
+
+def _contraste(ta, tb):
+    """A primeira fala tem uma palavra de comparação (falso/original/fake...) que a segunda troca por outra:
+    é comparação de propósito ("esse é falso, esse é o original"), não tentativa errada."""
+    pa, pb = set(ta) & PALAVRAS_PROTEGIDAS, set(tb) & PALAVRAS_PROTEGIDAS
+    return bool(pa) and pa != pb
+
+
+def _so_enchimento(u, toks):
+    return bool(u) and all(toks[i] in ENCHIMENTO_FORTE for i in u)
+
+
+def _ruido_sem_palavra(words, voz, a, b):
+    """Segundos com som de voz entre a e b sem nenhuma palavra transcrita (som de boca, "blá blá" engolido)."""
+    if not voz or b - a < 0.15:
+        return 0.0
+    tot = 0.0
+    for s, e in voz:
+        s, e = max(s, a + 0.05), min(e, b - 0.05)
+        if e <= s:
+            continue
+        coberto = sum(max(0.0, min(e, w["e"]) - max(s, w["s"])) for w in words if w["e"] > s and w["s"] < e)
+        tot += max(0.0, (e - s) - coberto)
+    return tot
+
+def limpar_tentativas(words, janela=25.0, voz=None):
     """Marca as palavras de tentativas abandonadas (a pessoa errou e refez). Devolve (manter[bool], removidos).
     1) recomeço: um pedaço falado parecido com o COMEÇO de um pedaço seguinte (até 25 s depois) é tentativa;
        sai ele e tudo entre ele e o recomeço (quando o recomeço vem em até 15 s);
@@ -501,6 +544,8 @@ def limpar_tentativas(words, janela=25.0):
             else:
                 mesmo_inicio = ta[0] == seguinte[0] or (len(ta) > 1 and len(seguinte) > 1 and ta[1] == seguinte[1])
                 eh = (mesmo_inicio and _sim(ta, seguinte[:len(ta) + 1]) >= 0.6) or _sim(ta, tb) >= 0.75
+            if eh and _contraste(ta, seguinte[:len(ta) + 2]):
+                eh = False   # "esse aqui é falso ... esse aqui é o original": comparação proposital, não erro
             if eh:
                 # fala de verdade entre a tentativa e o refazer (> 2 palavras de outro assunto) = não é tentativa
                 meio = [toks[i] for u in un[a + 1:b] if manter[u[0]] for i in u
@@ -532,9 +577,57 @@ def limpar_tentativas(words, janela=25.0):
             # entre a tentativa e o refazer não pode ter outra fala de verdade (só silêncio ou outras tentativas)
             meio = [t for u in un[a + 1:b] if manter[u[0]] for t in _exp([toks[i] for i in u])[:99]
                     if _exp([toks[i] for i in u])[:2] != ta[:2]]
-            if len(meio) <= 2 and _cobertura(ta, seg) >= 0.7 and len(seg) >= len(ta) - 1:
+            if len(meio) <= 2 and _cobertura(ta, seg) >= 0.7 and len(seg) >= len(ta) - 1 and not _contraste(ta, seg):
                 tirar(ua[0], ua[-1] + 1, "tentativa refeita depois")
                 break
+    # 1d) MESMA IDEIA, COMEÇO DIFERENTE (relato de 30/11): a pessoa começa, erra, faz um som com a boca
+    #     ("blá blá", "ai", "pera") e recomeça a mesma ideia com OUTRAS palavras iniciais. As regras acima só pegam
+    #     recomeços que começam igual. Aqui compara o CONTEÚDO (palavras com sentido, sem ordem e sem "de/que/o"):
+    #     se a fala seguinte (até 10 s depois) diz quase as mesmas coisas E a primeira foi abandonada (som de boca
+    #     sem palavra, palavra de enchimento, final pendurado ou palavras "chutadas" pela transcrição), sai a primeira.
+    #     Ganchos/CTAs alternativos completos (frase terminada, sem erro) não são tocados.
+    for a, ua in enumerate(un):
+        if not manter[ua[0]] or len(ua) < 2:
+            continue
+        ta = [toks[i] for i in ua if toks[i] not in ENCHIMENTO]
+        ra = _radicais(ta)
+        if not ra or len(ta) > 30:
+            continue
+        b = next((k for k in range(a + 1, len(un)) if manter[un[k][0]] and not _so_enchimento(un[k], toks)), None)
+        if b is None:
+            continue
+        ub = un[b]
+        gap = words[ub[0]]["s"] - words[ua[-1]]["e"]
+        if gap > 10.0:
+            continue
+        meio = [toks[i] for u in un[a + 1:b] if manter[u[0]] for i in u if toks[i] not in ENCHIMENTO]
+        if len(meio) > 2:
+            continue
+        seguinte = [toks[i] for u in un[b:b + 4] if manter[u[0]] for i in u]
+        rb = _radicais(seguinte[:len(ta) + 10])
+        comum = len(ra & rb); ov = comum / len(ra)
+        ultima = words[ua[-1]]["w"]
+        pendurada = toks[ua[-1]] in PENDURADAS or not re.search(r"[.?!]$", ultima)
+        ps = [words[i].get("p", 1.0) for i in ua[-2:]]
+        enchimento = (any(toks[i] in ENCHIMENTO for i in ua[-3:])
+                      or any(toks[i] in ENCHIMENTO for u in un[a + 1:b] for i in u))
+        fim_a = words[ua[-1]]["e"]
+        sinal = (enchimento
+                 or _ruido_sem_palavra(words, voz, fim_a, min(words[ub[0]]["s"], fim_a + 3.0)) >= 0.2
+                 or (sum(ps) / len(ps) < 0.45))
+        completa = re.search(r"[.?!]$", ultima) and len(ta) >= 3 and toks[ua[-1]] not in PENDURADAS
+        if completa and not enchimento:
+            continue          # frase inteira e sem "blá blá": pode ser gancho/CTA alternativo, não é tentativa
+        if (comum >= 2 and ov >= 0.5 and (sinal or pendurada)) or (comum >= 1 and ov >= 0.3 and sinal and len(ta) <= 10):
+            fim = ub[0]       # sai a tentativa e o "blá blá" entre ela e o recomeço
+            tirar(ua[0], fim, "tentativa refeita com outras palavras")
+    # 1e) fala só de enchimento ("blá blá", "ahn", "pera") isolada por pausas: sai
+    for ua in un:
+        if manter[ua[0]] and _so_enchimento(ua, toks):
+            antes = words[ua[0]]["s"] - words[ua[0] - 1]["e"] if ua[0] > 0 else 99
+            depois = words[ua[-1] + 1]["s"] - words[ua[-1]]["e"] if ua[-1] + 1 < n else 99
+            if antes >= 0.3 and depois >= 0.3:
+                tirar(ua[0], ua[-1] + 1, "som de enchimento (blá blá)")
     # 1b) palavra solta, isolada por pausas (a pessoa começou e parou): "Quer ... [pausa] ... Quer presentear"
     for a, ua in enumerate(un):
         if len(ua) != 1 or not manter[ua[0]]:
@@ -569,7 +662,8 @@ def limpar_tentativas(words, janela=25.0):
                     if any(re.search(r"[.?!…]$", words[k]["w"]) or words[k + 1]["s"] - words[k]["e"] >= 0.6
                            for k in range(i, j)):
                         break
-                    if toks[i:i + L] == toks[j:j + L] and not (set(toks[i:i + L]) <= PALAVRAS_PROTEGIDAS):
+                    if toks[i:i + L] == toks[j:j + L] and not (set(toks[i:i + L]) <= PALAVRAS_PROTEGIDAS) \
+                            and not _contraste(toks[i:j], toks[j:j + (j - i) + 2]):
                         tirar(i, j, "recomeço no meio da frase"); achou = True; break
                 if achou:
                     break
@@ -583,7 +677,7 @@ def limpar(tr):
     words = tr.get("palavras") or []
     if tr.get("versao", 1) < 2 or not words:
         return words, [], tr.get("frases") or []
-    manter, removidos = limpar_tentativas(words)
+    manter, removidos = limpar_tentativas(words, voz=tr.get("trechos_voz"))
     kept = [w for w, m in zip(words, manter) if m]
     return kept, removidos, frases_das_palavras(kept)
 
@@ -786,6 +880,116 @@ def word_captions(video, data):
         t0 += sg["e"] - sg["s"]
     return out
 
+# ---------------------------------------------------------------- MONTAGEM DOS TRECHOS (sem travadas, sem imagem quebrada)
+FPS = 30
+SR = 48000
+progresso_trechos = None   # o worker liga aqui uma função (0..1) para a barra da Fila andar durante a montagem
+ERROS_DECODIFICACAO = re.compile(r"error while decoding|corrupt|invalid nal|missing reference|"
+                                 r"decode_slice|concealing|could not find ref|no frame!|too many packets buffered", re.I)
+
+
+def _info_video(path):
+    """Rotação e cor do bruto (uma consulta por arquivo)."""
+    if path not in _INFO_CACHE:
+        _INFO_CACHE[path] = {"hdr": is_hdr(path)}
+    return _INFO_CACHE[path]
+_INFO_CACHE = {}
+
+
+def _cmd_trecho(src, s, e, vel, saida, reduzir_ruido=True, recuo=0.0, hdr=False):
+    """Um trecho do bruto -> arquivo com imagem e áudio do MESMO tamanho exato.
+    - imagem: quadros regulares a 30 fps desde o instante 0 do trecho (fps start_time=0); se o bruto acabar antes
+      (quadros faltando/irregulares do iPhone), repete o último quadro só até o fim do trecho, nunca além;
+    - áudio: começa no 0 (silêncio se o bruto começar atrasado) e tem exatamente o mesmo tamanho da imagem;
+    - recuo: em vez de buscar direto no ponto do corte, decodifica desde alguns segundos antes (modo seguro, usado
+      quando a busca rápida deu erro de decodificação = imagem desconfigurada/quadros cinza ou verdes).
+    Gravado sem perda (x264 lossless + PCM): a qualidade final depende só da exportação final."""
+    d = e - s
+    n = max(1, round(d / vel * FPS))           # quadros do trecho no vídeo final
+    amostras = round(n / FPS * SR)              # áudio com o mesmo tamanho exato
+    tm = TONEMAP_HDR if hdr else "format=yuv420p,"
+    ini = max(0.0, s - recuo)
+    off = s - ini                                # quanto pular dentro do que foi decodificado
+    nr = "highpass=f=80,afftdn=nf=-25:tn=1," if reduzir_ruido else ""
+    fc = (f"[0:v]trim=start={off:.3f}:end={off + d:.3f},setpts=(PTS-{off:.3f}/TB)/{vel},{tm}"
+          f"scale={W}:{H}:force_original_aspect_ratio=increase:flags=lanczos,crop={W}:{H},setsar=1,"
+          f"fps={FPS}:start_time=0,tpad=stop_mode=clone:stop_duration={n / FPS + 1:.3f},"
+          f"trim=end_frame={n},setpts=N/{FPS}/TB[v];"
+          f"[0:a]aresample={SR}:first_pts=0,atrim=start={off:.3f}:end={off + d:.3f},asetpts=PTS-STARTPTS,"
+          f"aformat=sample_fmts=fltp:channel_layouts=stereo,{nr}"
+          # fade de 20/30 ms nas pontas (sem estalo). Antes era feito com "areverse", que segura o áudio do trecho
+          # inteiro na memória: em trecho longo o ffmpeg descartava quadros de imagem esperando o áudio = TRAVADA
+          f"afade=t=in:d=0.02,afade=t=out:st={max(0.0, d - 0.03):.3f}:d=0.03,"
+          f"{'atempo=' + str(vel) + ',' if abs(vel - 1) > 1e-3 else ''}"
+          f"apad,atrim=end_sample={amostras},asetpts=N/{SR}/TB[a]")
+    return (["ffmpeg", "-y", "-v", "warning", "-ss", f"{ini:.3f}", "-i", src, "-filter_complex", fc,
+             "-map", "[v]", "-map", "[a]", "-max_muxing_queue_size", "100000",
+             "-c:v", "libx264", "-preset", "ultrafast", "-qp", "0", "-threads", "2",
+             "-pix_fmt", "yuv420p", "-c:a", "pcm_s16le", "-ar", str(SR), "-ac", "2", saida], n, amostras)
+
+
+def _gerar_trecho(args):
+    i, sg, video, vel, pasta, reduzir_ruido = args
+    src = sg.get("fonte", video)
+    hdr = _info_video(src)["hdr"]
+    saida = os.path.join(pasta, f"t{i:04d}.mkv")
+    tentativas = [0.0, 3.0]                      # 1) busca rápida  2) modo seguro: decodifica desde 3 s antes
+    aviso = ""
+    for recuo in tentativas:
+        cmd, n, amostras = _cmd_trecho(src, sg["s"], sg["e"], vel, saida, reduzir_ruido, recuo, hdr)
+        r = subprocess.run(cmd, capture_output=True, text=True)
+        problema = r.returncode != 0 or ERROS_DECODIFICACAO.search(r.stderr or "")
+        if not problema:
+            return saida, n, amostras, aviso
+        aviso = f"trecho {i} ({sg['s']:.2f}-{sg['e']:.2f}s): {(r.stderr or '').strip()[-300:]}"
+    if r.returncode != 0:
+        sys.stderr.write(r.stderr[-4000:])
+        raise SystemExit(f"falhou: trecho {i} ({sg['s']:.2f}-{sg['e']:.2f}s)")
+    return saida, n, amostras, aviso + " (mantido no modo seguro)"
+
+
+def montar_trechos(video, trechos, vel, pasta, reduzir_ruido=True, paralelo=None):
+    """Gera cada trecho separado (em paralelo) e emenda todos sem recodificar. Devolve o arquivo da base
+    (já cortada e acelerada). Confere no fim: imagem e áudio têm de ter o mesmo tamanho (sem travada)."""
+    from concurrent.futures import ThreadPoolExecutor
+    pasta = os.path.abspath(pasta)
+    os.makedirs(pasta, exist_ok=True)
+    paralelo = paralelo or max(1, min(6, (os.cpu_count() or 2) // 2))
+    jobs = [(i, sg, video, vel, pasta, reduzir_ruido) for i, sg in enumerate(trechos)]
+    res, feitos = [None] * len(jobs), 0
+    with ThreadPoolExecutor(paralelo) as ex:
+        futuros = {ex.submit(_gerar_trecho, j): j[0] for j in jobs}
+        from concurrent.futures import as_completed
+        for fu in as_completed(futuros):
+            res[futuros[fu]] = fu.result(); feitos += 1
+            if progresso_trechos:
+                try:
+                    progresso_trechos(feitos / len(jobs))
+                except Exception:
+                    pass
+    for _, _, _, aviso in res:
+        if aviso:
+            print("AVISO decodificação:", aviso)
+    lista = os.path.join(pasta, "lista.txt")
+    with open(lista, "w") as f:
+        for saida, _, _, _ in res:
+            f.write("file '" + saida.replace("'", "'\\''") + "'\n")
+    base = os.path.join(pasta, "base.mkv")
+    run(["ffmpeg", "-y", "-v", "error", "-f", "concat", "-safe", "0", "-i", lista, "-c", "copy", base])
+    # conferência: quadros e amostras esperados x gerados
+    quadros = sum(n for _, n, _, _ in res); amostras = sum(a for _, _, a, _ in res)
+    r = subprocess.run(["ffprobe", "-v", "error", "-count_packets", "-show_entries",
+                        "stream=codec_type,nb_read_packets", "-of", "json", base], capture_output=True, text=True)
+    try:
+        st = {s["codec_type"]: int(s.get("nb_read_packets", 0)) for s in json.loads(r.stdout)["streams"]}
+        if st.get("video") != quadros:
+            print(f"AVISO: base com {st.get('video')} quadros, esperado {quadros}")
+    except Exception as e:
+        print("conferência da base não rodou:", e)
+    print(f"{len(trechos)} trechos montados: {quadros / FPS:.2f}s de imagem, {amostras / SR:.2f}s de áudio")
+    return base
+
+
 def render(video, out=None, images_root=None, sound=None, surpresa=False, uau=False):
     _, plan_path, default_out = paths(video)
     out = out or default_out
@@ -810,33 +1014,21 @@ def render(video, out=None, images_root=None, sound=None, surpresa=False, uau=Fa
         if surpresa and out == default_out:
             out = default_out.replace("_editado.mp4", "_editado_versao_surpresa.mp4")
     font = next(f for f in FONT_CANDIDATES if os.path.exists(f))
-    # cada trecho entra como input próprio (-ss/-to): evita estourar memória com vídeos longos
+    # TRAVADAS (relato de 30/11): antes todos os trechos entravam juntos num filtro "concat". Quando a imagem de um
+    # trecho saía um pouco mais curta que o áudio (vídeo de iPhone com quadros irregulares, fim de arquivo, quadro
+    # perdido na busca), o concat deixava um BURACO na imagem: ela congelava enquanto o áudio seguia, e o atraso se
+    # somava a cada corte. Agora cada trecho é gerado sozinho, com imagem e áudio do MESMO tamanho exato (em quadros),
+    # e só depois os trechos são emendados sem recodificar. Ver montar_trechos().
     if data.get("proteger_silabas", True):
         data["trechos"] = proteger_silabas(data["trechos"], video)
-    inputs = []
-    for sg in data["trechos"]:
-        inputs += ["-ss", f"{sg['s']:.3f}", "-to", f"{sg['e']:.3f}", "-i", sg.get("fonte", video)]
-    fc = []
-    # cortes + zoom por trecho
-    for i, sg in enumerate(data["trechos"]):
-        z = sg.get("zoom", 1.0)
-        tm = TONEMAP_HDR if is_hdr(sg.get("fonte", video)) else "format=yuv420p,"
-        fc.append(f"[{i}:v]setpts=PTS-STARTPTS,{tm}"
-                  f"scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},"
-                  f"scale=iw*{z}:-2,crop={W}:{H}:(iw-{W})/2:(ih-{H})*0.2,setsar=1,fps=30[v{i}]")
-        nr = "highpass=f=80,afftdn=nf=-25:tn=1," if data.get("reduzir_ruido", True) else ""
-        fc.append(f"[{i}:a]asetpts=PTS-STARTPTS,{nr}"
-                  f"afade=t=in:d=0.02,areverse,afade=t=in:d=0.03,areverse[a{i}]")
-    n = len(data["trechos"])
-    fc.append("".join(f"[v{i}][a{i}]" for i in range(n)) + f"concat=n={n}:v=1:a=1[vc][ac]")
-    last, alast0 = "vc", "ac"
     vel = float(data.get("velocidade", VELOCIDADE))
-    if abs(vel - 1.0) > 1e-3:   # acelera fala e imagem; tempos de título/sobreposições são no vídeo já acelerado
-        fc.append(f"[vc]setpts=PTS/{vel}[vs]")
-        fc.append(f"[ac]atempo={vel}[as]")
-        last, alast0 = "vs", "as"
+    base = montar_trechos(video, data["trechos"], vel, os.path.splitext(out)[0] + "_trechos",
+                          reduzir_ruido=data.get("reduzir_ruido", True))
+    inputs = ["-i", base]
+    fc = ["[0:v]null[vs]", "[0:a]anull[as]"]   # base já cortada e acelerada; tempos de título/imagens são nela
+    last, alast0 = "vs", "as"
     taps = []  # momentos de "toque"
-    idx = len(data["trechos"])
+    idx = 1
     def snd_path(name):
         p = os.path.join(HERE, "sons", f"{name}.wav")
         return p if os.path.exists(p) else None   # sem arquivo aprovado = sem som
@@ -953,9 +1145,15 @@ def render(video, out=None, images_root=None, sound=None, surpresa=False, uau=Fa
         last, alast = "fv", "fa"
     cmd = ["ffmpeg", "-y", *inputs, "-filter_complex", ";".join(fc), "-map", f"[{last}]",
            "-map", f"[{alast}]", "-c:v", "libx264", "-preset", "slow", "-crf", "16",
+           # teto de bitrate: o pico do crf 16 travava a reprodução em celular (imagem parava, áudio seguia)
+           "-maxrate", "16M", "-bufsize", "32M", "-profile:v", "high", "-level:v", "4.2", "-g", str(FPS * 2),
            "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv",
            "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart", out]
-    run(cmd)
+    try:
+        run(cmd)
+    finally:
+        import shutil
+        shutil.rmtree(os.path.splitext(out)[0] + "_trechos", ignore_errors=True)
     print(f"ok -> {out} ({duration(out):.1f}s, {os.path.getsize(out)/1e6:.1f} MB)")
     if os.path.getsize(out) > 24.5e6:
         versao_pc(out)
