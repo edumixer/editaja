@@ -27,14 +27,14 @@ import modal
 # editor.py e sons: na pasta "editor" ao lado deste arquivo (pacote de deploy) ou em <projeto>/sistema
 _AQUI = pathlib.Path(__file__).resolve().parent
 SISTEMA = _AQUI / "editor" if (_AQUI / "editor" / "editor.py").exists() else _AQUI.parent.parent / "sistema"
-MODELO_URL = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small-q5_1.bin"
 
 image = (
     modal.Image.debian_slim(python_version="3.12")
     .apt_install("ffmpeg", "fonts-dejavu-core", "fonts-noto-color-emoji", "fonts-inter", "curl")
-    .pip_install("pywhispercpp", "Pillow", "supabase>=2.4", "fastapi[standard]", "anthropic", "boto3")
-    # modelo de voz baixado na montagem da imagem (não precisa subir 180 MB do seu PC)
-    .run_commands(f"mkdir -p /editor/modelos && curl -L --fail -o /editor/modelos/ggml-small-q5_1.bin {MODELO_URL}")
+    .pip_install("faster-whisper==1.2.1", "av==13.1.0", "requests", "numpy", "Pillow", "supabase>=2.4", "fastapi[standard]", "anthropic", "boto3")
+    # Whisper large-v3-turbo (português bem melhor que o small antigo), baixado na montagem da imagem
+    .run_commands("python -c \"from faster_whisper import WhisperModel as M; "
+                  "M('large-v3-turbo', device='cpu', compute_type='int8', download_root='/modelos')\"")
     .add_local_file(str(SISTEMA / "editor.py"), "/editor/editor.py")
     .add_local_dir(str(SISTEMA / "sons"), "/editor/sons")
 )
@@ -455,12 +455,30 @@ def _casar_texto(frases, texto):
     return faixa if melhor >= 0.45 else None
 
 
+CONECTIVOS_INICIO = ("e ", "então", "entao", "que ", "mas ", "porque", "aí", "ai ", "só que", "so que", "tipo")
+
+
+def _continua(texto_anterior, texto_seguinte, pausa):
+    """A fala seguinte é a CONTINUAÇÃO da anterior (não um take alternativo)?
+    - a anterior terminou pendurada ("... e esgota. Então") ou sem pontuação de fim;
+    - ou a seguinte começa com conectivo ("E difícil de ele não gostar?") logo depois (< 4 s)."""
+    ant = texto_anterior.strip().lower()
+    ultima = re.sub(r"[^\wà-ú]", "", ant.split()[-1]) if ant.split() else ""
+    if ultima in ("então", "entao", "e", "mas", "que", "porque", "aí", "ai", "pra", "para", "de", "o", "a", "no", "na") \
+            or not re.search(r"[.?!]$", ant):
+        return True
+    return pausa < 4.0 and texto_seguinte.strip().lower().startswith(CONECTIVOS_INICIO)
+
+
 def _blocos(frases, pausa=PAUSA_ENTRE_TAKES):
-    """Junta frases separadas por pausas curtas. Cada bloco = um take falado de uma vez."""
+    """Junta frases separadas por pausas curtas, e frases que continuam a anterior. Cada bloco = um take completo."""
     out = []
     for f in frases:
-        if out and f["s"] - out[-1]["e"] < pausa:
-            out[-1]["e"] = f["e"]; out[-1]["texto"] += " " + f["texto"]
+        if out and (f["s"] - out[-1]["e"] < pausa or _continua(out[-1]["texto"], f["texto"], f["s"] - out[-1]["e"])):
+            t = f["texto"]
+            if not re.search(r"[.?!]$", out[-1]["texto"].strip()):
+                t = t[:1].lower() + t[1:]   # "... Então corre" e não "Então Corre"
+            out[-1]["e"] = f["e"]; out[-1]["texto"] += " " + t
         else:
             out.append({"s": f["s"], "e": f["e"], "texto": f["texto"]})
     return out
@@ -558,14 +576,16 @@ def _dentro(trechos, s, e):
     return [dict(t, s=max(t["s"], s), e=min(t["e"], e)) for t in trechos if t["s"] < e and t["e"] > s]
 
 
-def _faixa(trechos, x, total):
-    """Trechos de um gancho/CTA. Se o plano tirou essa fala (achou que era repetição), usa a fala inteira
-    com folga no fim para não cortar a última sílaba."""
+def _faixa(trechos, x, total, removidos=()):
+    """Trechos de um gancho/CTA, do jeito que o plano cortou (sem respiros e SEM as tentativas erradas).
+    Se o plano não tem fala nessa faixa (gancho marcado à mão num lugar sem corte), usa a faixa inteira,
+    tirando o que o plano marcou como tentativa repetida e com folga no fim para não cortar a última sílaba."""
     s, e = max(0.0, x["s"] - FOLGA_INI), min(total, x["e"] + FOLGA_FIM)
     dentro = _dentro(trechos, s, e)
-    if sum(t["e"] - t["s"] for t in dentro) >= 0.5 * (x["e"] - x["s"]):
+    if dentro:
         return dentro
-    return [{"s": round(s, 3), "e": round(e, 3), "texto": x.get("texto", ""), "zoom": 1.0}]
+    inteira = [{"s": round(s, 3), "e": round(e, 3), "texto": x.get("texto", ""), "zoom": 1.0}]
+    return _subtrair(inteira, [(r["s"], r["e"]) for r in removidos or ()]) or inteira
 
 
 def _resolver(frases, lista):
@@ -602,7 +622,8 @@ def _combinacoes(plano, frases, comb, duracao, deteccao=None):
         pares = [(a, b) for a in hs for b in cs]
     saida = []
     for (i, h), (j, c) in pares:
-        tr = (_faixa(plano["trechos"], h, duracao) if h else []) + corpo + (_faixa(plano["trechos"], c, duracao) if c else [])
+        rem = plano.get("removidos") or []
+        tr = (_faixa(plano["trechos"], h, duracao, rem) if h else []) + corpo + (_faixa(plano["trechos"], c, duracao, rem) if c else [])
         rot = " + ".join(x for x in (f"Gancho {i + 1}" if h and len(hooks) > 1 else "", f"CTA {j + 1}" if c and len(ctas) > 1 else "") if x)
         saida.append((rot, i, j, tr))
     return saida, hooks, ctas
@@ -649,21 +670,41 @@ def _versoes_em_paralelo(db, v, combos, hooks, ctas, produto_id):
         return combos[:1] if criados else None   # alguma já foi criada: não duplica editando em sequência
 
 
-def _transcrever(db, v, bruto, editor):
-    """Transcreve uma vez só: guarda brutos/<dono>/<id>/transcricao.json e reaproveita (prévia de ganchos e edição)."""
+def _dicas_transcricao(db, v):
+    """Nomes que o Whisper precisa escrever certo: produto do vídeo (nome + palavras) e produtos da conta."""
+    dicas = []
+    try:
+        for p in db.table("produtos").select("nome, palavras").eq("owner_id", v["owner_id"]).limit(30).execute().data or []:
+            dicas += [p.get("nome") or ""] + list(p.get("palavras") or [])
+    except Exception as e:
+        print("produtos indisponíveis para a transcrição:", e)
+    vistos, out = set(), []
+    for d in dicas:
+        d = " ".join(str(d).split())
+        if 3 <= len(d) <= 40 and d.lower() not in vistos:
+            vistos.add(d.lower()); out.append(d)
+    return out[:40]
+
+
+def _transcrever(db, v, bruto, editor, completa=False):
+    """Transcreve uma vez só: guarda brutos/<dono>/<id>/transcricao-v3.json e reaproveita (prévia de ganchos e edição).
+    Devolve as frases LIMPAS (sem as tentativas erradas), as mesmas que o plano de cortes usa.
+    completa=True devolve (frases_limpas, palavras_mantidas, transcricao_inteira)."""
     tr_path = editor.paths(bruto)[0]
-    cache = str(pathlib.PurePosixPath(v["bruto_path"].removeprefix("r2:")).parent / "transcricao.json")   # fica no Supabase (pequeno)
+    cache = str(pathlib.PurePosixPath(v["bruto_path"].removeprefix("r2:")).parent / "transcricao-v3.json")   # fica no Supabase (pequeno)
     try:
         with open(tr_path, "wb") as f:
             f.write(db.storage.from_("brutos").download(cache))
     except Exception:
-        editor.transcribe(bruto)
+        editor.transcribe(bruto, dicas=_dicas_transcricao(db, v))
         try:
             with open(tr_path, "rb") as f:
                 db.storage.from_("brutos").upload(cache, f.read(), {"content-type": "application/json", "upsert": "true"})
         except Exception as e:
             print("transcrição não guardada:", e)
-    return (json.load(open(tr_path)).get("frases") or []) if os.path.exists(tr_path) else []
+    tr = json.load(open(tr_path)) if os.path.exists(tr_path) else {}
+    palavras, _removidos, frases = editor.limpar(tr)
+    return (frases, palavras, tr) if completa else frases
 
 
 @app.function(secrets=segredos, cpu=4.0, memory=4096, timeout=60 * 15)
@@ -730,12 +771,8 @@ def editar(video_id: str):
             dur_bruto = editor.duration(bruto)
 
             and_.fase("transcricao", esperado_s=max(10, dur_bruto * 0.6))
-            frases = _transcrever(db, v, bruto, editor)
+            frases, palavras, _tr = _transcrever(db, v, bruto, editor, completa=True)   # sem as tentativas erradas
             tr_path, plano_path, saida_padrao = editor.paths(bruto)
-            try:
-                palavras = json.load(open(tr_path)).get("palavras") or []
-            except Exception:
-                palavras = []
 
             and_.fase("cortes", esperado_s=max(5, dur_bruto * 0.15))
             editor.plan(bruto)

@@ -73,6 +73,8 @@ def proteger_silabas(trechos, video, quieto_db=-45, quieto_dur=0.06, max_fim=0.8
         src = sg.get("fonte", video); sg = dict(sg)
         nxt = next((t["s"] for t in trechos[i + 1:] if t.get("fonte", video) == src and t["s"] >= sg["e"]), None)
         lim = sg["e"] + max_fim if nxt is None else min(sg["e"] + max_fim, nxt - 0.02)
+        if sg.get("limite_fim") is not None:   # depois vem uma tentativa apagada: não deixar ela voltar
+            lim = max(sg["e"], min(lim, sg["limite_fim"]))
         e0 = sg["e"] - 0.05
         db = _env_db(src, e0, lim)
         cut = None
@@ -87,7 +89,10 @@ def proteger_silabas(trechos, video, quieto_db=-45, quieto_dur=0.06, max_fim=0.8
         sg["e"] = round(novo, 3)
         # início: recua até o silêncio antes da 1ª sílaba (máx. 0.2 s)
         prv = max([t["e"] for t in out if t.get("fonte", video) == src and t["e"] <= sg["s"]], default=0.0)
-        s0 = max(prv, sg["s"] - 0.2); db = _env_db(src, s0, sg["s"] + 0.01)
+        s0 = max(prv, sg["s"] - 0.2)
+        if sg.get("limite_ini") is not None:
+            s0 = max(s0, min(sg["s"], sg["limite_ini"]))
+        db = _env_db(src, s0, sg["s"] + 0.01)
         ini = sg["s"]
         for j in range(len(db) - 1, k - 2, -1):
             if all(x < quieto_db for x in db[max(0, j - k + 1):j + 1]):
@@ -169,9 +174,163 @@ def voiced_chunks(wav, noise_db=-35, min_sil=0.25, min_len=0.15):
         out.append([cur, total])
     return out
 
-def transcribe(video, model=None):
-    """Acha os trechos com voz pelo áudio e transcreve cada um com whisper.cpp (modelo ggml local).
-    Saída: "frases" (s/e precisos, texto) e "palavras" (tempo aproximado dentro da frase)."""
+WHISPER_MODELO = os.environ.get("WHISPER_MODELO", "large-v3-turbo")   # faster-whisper (bem melhor no português que o small)
+WHISPER_PASTA = os.environ.get("WHISPER_PASTA", "/modelos")
+PROMPT_PT = ("Vídeo de TikTok falado em português do Brasil, com pontuação e acentuação corretas. "
+             "Transcreva exatamente o que foi dito, inclusive frases repetidas e recomeços. "
+             "Palavras comuns: precinho, carrinho laranja, TikTok Shop, Black Friday, frete grátis, cupom, presentaço.")
+
+# Frases que o Whisper INVENTA em silêncio/ruído (créditos de legenda, despedidas de YouTube). Nunca são fala real
+# do vídeo: saem da transcrição e nunca viram gancho/CTA.
+VOCABULARIO = "precinho, carrinho laranja, TikTok Shop, Black Friday, frete grátis, cupom, presentaço"
+ALUCINACOES = re.compile(
+    r"legenda|transcri|amara\.org|inscrev|obrigad[oa] por assistir|ativ[ae] o sininho|deixe? (o )?(seu )?like|"
+    r"at[eé] a pr[oó]xima|at[eé] o pr[oó]ximo v[ií]deo|tchau,? tchau|^\W*(m[uú]sica|aplausos|risos)\W*$", re.I)
+
+def _janelas(chunks, max_len=24.0):
+    """Junta os trechos com voz em janelas de até ~24 s, quebrando nas pausas. Janela curta = o Whisper
+    não 'pula' frase repetida (recomeço) e o tempo de cada palavra fica preciso."""
+    out = []
+    for s, e in chunks:
+        if out and e - out[-1][0] <= max_len and s - out[-1][1] < 3.0:
+            out[-1][1] = e
+        else:
+            out.append([s, e])
+    return out
+
+def _corrigir_texto(t, dicas=()):
+    """Correções leves de transcrição: espaços, nomes de produto com a grafia certa."""
+    t = re.sub(r"\s+", " ", t).strip()
+    t = re.sub(r"\s+([,.!?…])", r"\1", t)
+    for d in dicas or ():
+        if len((d or "").strip()) >= 3:
+            t = _trocar_sem_acento(t, d.strip())
+    return t
+
+def norm_txt(t):
+    t = unicodedata.normalize("NFD", t.lower())
+    return "".join(c for c in t if unicodedata.category(c) != "Mn")
+
+def _trocar_sem_acento(t, nome):
+    """Troca 'serum facial'/'Sérum Facil' etc. pela grafia cadastrada do produto (ignora acento/maiúscula)."""
+    alvo = norm(nome.replace(" ", "")); ws = t.split(" "); n = len(nome.split())
+    if not alvo or n > 4:
+        return t
+    i = 0; out = []
+    while i < len(ws):
+        trecho = ws[i:i + n]
+        if len(trecho) == n and norm("".join(trecho)) == alvo:
+            fim = re.search(r"[,.!?…]+$", trecho[-1]); out.append(nome + (fim.group(0) if fim else "")); i += n
+        else:
+            out.append(ws[i]); i += 1
+    return " ".join(out)
+
+def transcribe(video, model=None, dicas=None):
+    """Acha os trechos com voz pelo áudio e transcreve com o Whisper (faster-whisper large-v3-turbo, português fixo,
+    tempo por palavra). Saída: "palavras" (tempo real de cada palavra), "frases" (frases completas, quebradas na
+    pontuação e nas pausas) e "trechos_voz" (onde tem voz, pelo áudio). Sem faster-whisper, usa o whisper.cpp antigo."""
+    try:
+        import faster_whisper  # noqa: F401
+    except ImportError:
+        return _transcribe_cpp(video, model)
+    import tempfile, wave
+    import numpy as np
+    from faster_whisper import WhisperModel
+    tr_path, _, _ = paths(video)
+    wav = tempfile.mktemp(suffix=".wav")
+    run(["ffmpeg", "-y", "-i", video, "-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", wav])
+    chunks = voiced_chunks(wav, noise_db=-38, min_sil=0.2)
+    with wave.open(wav) as wf:
+        audio = np.frombuffer(wf.readframes(wf.getnframes()), dtype=np.int16).astype(np.float32) / 32768
+    os.remove(wav)
+    dicas = [d for d in (dicas or []) if d]
+    prompt = PROMPT_PT + (" Produtos e nomes citados: " + ", ".join(dicas) + "." if dicas else "")
+    m = WhisperModel(model or WHISPER_MODELO, device="cpu", compute_type="int8",
+                     download_root=WHISPER_PASTA if os.path.isdir(WHISPER_PASTA) else None,
+                     cpu_threads=os.cpu_count() or 4)
+    words = []
+    for s, e in _janelas(chunks):
+        s0 = max(0.0, s - 0.15)
+        a = audio[int(s0 * 16000): int((e + 0.25) * 16000)]
+        segs, _ = m.transcribe(a, language="pt", task="transcribe", beam_size=5, word_timestamps=True,
+                               condition_on_previous_text=False, initial_prompt=prompt, vad_filter=False,
+                               hotwords=", ".join(dicas) if dicas else None, temperature=[0.0, 0.2, 0.4])
+        for sg in segs:
+            if sg.no_speech_prob > 0.8 and sg.avg_logprob < -1.0:
+                continue
+            ps = [w.probability for w in (sg.words or [])]
+            if ALUCINACOES.search(sg.text or "") and len((sg.text or "").split()) <= 8:
+                continue   # "Legendas por...", "Até a próxima!" inventado no silêncio
+            if ps and sum(ps) / len(ps) < 0.35:
+                continue   # segmento quase todo "chutado" pelo modelo
+            for w in sg.words or []:
+                txt = w.word.strip()
+                if not txt or re.fullmatch(r"[\[\(].*[\]\)]", txt):
+                    continue
+                words.append({"s": round(float(s0 + w.start), 3), "e": round(float(s0 + w.end), 3), "w": txt,
+                              "p": round(float(w.probability), 3)})
+    words = _ajustar_ao_audio(words, chunks)
+    # nome do produto com a grafia certa (palavra a palavra, ex.: "serum" -> "Sérum")
+    for d in dicas:
+        if len(d.split()) == 1 and len(d) >= 4:
+            for w in words:
+                core = re.sub(r"[,.!?…]+$", "", w["w"])
+                if norm(core) == norm(d) and core != d:
+                    w["w"] = d + w["w"][len(core):]
+    frases = frases_das_palavras(words)
+    json.dump({"frases": frases, "palavras": words, "trechos_voz": [[round(a, 3), round(b, 3)] for a, b in chunks],
+               "modelo": f"faster-whisper {model or WHISPER_MODELO}", "versao": 3},
+              open(tr_path, "w"), ensure_ascii=False, indent=1)
+    print(f"{len(frases)} frases, {len(words)} palavras -> {tr_path}")
+
+def _ajustar_ao_audio(words, chunks, max_dur=1.0):
+    """O Whisper às vezes 'estica' uma palavra por cima de um silêncio ou de uma tentativa abandonada
+    (ex.: "Quer" indo de 19,9 s a 23,4 s). Palavra longa demais é grudada na fala MAIS PRÓXIMA (a palavra
+    seguinte ou a anterior) e encaixada no trecho de voz dela. Assim o corte não puxa silêncio nem pedaço
+    errado, e a palavra continua na frase certa ("Quer presentear o seu marido?")."""
+    def trecho(t):
+        best = None
+        for a, b in chunks:
+            if a - 0.05 <= t <= b + 0.05:
+                return a, b
+            if b < t:
+                best = (a, b)
+        return best
+    for i, w in enumerate(words):
+        if w["e"] - w["s"] <= max_dur:
+            continue
+        prox = words[i + 1] if i + 1 < len(words) else None
+        ant = words[i - 1] if i > 0 else None
+        gap_prox = prox["s"] - w["e"] if prox else 99
+        gap_ant = w["s"] - ant["e"] if ant else 99
+        if prox and gap_prox <= gap_ant:
+            c = trecho(prox["s"])
+            ini = min(c[0], prox["s"] - 0.25) if c else prox["s"] - 0.4
+            w["s"] = round(max(w["s"], ini), 3)
+            w["e"] = round(max(w["s"] + 0.15, min(w["e"], prox["s"])), 3)
+        elif ant:
+            c = trecho(ant["e"])
+            fim = max(c[1] + 0.1, ant["e"] + 0.25) if c else ant["e"] + 0.4
+            w["e"] = round(min(w["e"], fim), 3)
+            w["s"] = round(min(max(w["s"], ant["e"]), w["e"] - 0.15), 3)
+    return words
+
+def frases_das_palavras(words, pausa=0.45, max_palavras=40):
+    """Frases completas: termina em . ? ! ou numa pausa longa. Vírgula/pausa curta não quebram a frase."""
+    out, cur = [], []
+    for i, w in enumerate(words):
+        if cur and (w["s"] - cur[-1]["e"] >= pausa or len(cur) >= max_palavras):
+            out.append(cur); cur = []
+        cur.append(w)
+        if re.search(r"[.?!…]$", w["w"]):
+            out.append(cur); cur = []
+    if cur:
+        out.append(cur)
+    cap = lambda t: t[:1].upper() + t[1:]
+    return [{"s": p[0]["s"], "e": p[-1]["e"], "texto": cap(_corrigir_texto(" ".join(x["w"] for x in p)))} for p in out]
+
+def _transcribe_cpp(video, model=None):
+    """Versão antiga (whisper.cpp small). Só usada se o faster-whisper não estiver instalado."""
     import tempfile
     import numpy as np
     from pywhispercpp.model import Model
@@ -252,6 +411,182 @@ def is_retake(a, b):
     whole_sim = difflib.SequenceMatcher(None, ta, tb).ratio()
     return (same_start and prefix_sim >= 0.6) or whole_sim >= 0.75
 
+# ---------------------------------------------------------------- TENTATIVAS REPETIDAS (regra fixa: fica só a última)
+CONECTIVOS = {"entao", "e", "ai", "mas", "porque", "que", "tipo", "olha", "gente"}
+PALAVRAS_PROTEGIDAS = {"falso", "falsa", "fake", "original", "muito", "nao", "sim"}   # repetição proposital ("falso, falso")
+
+def _unidades(words, pausa=0.3):
+    """Pedaços falados de uma vez: quebra em pausa >= 0,3 s ou no fim de frase (. ? !)."""
+    out, cur = [], []
+    for i, w in enumerate(words):
+        if cur and w["s"] - words[i - 1]["e"] >= pausa:
+            out.append(cur); cur = []
+        cur.append(i)
+        if re.search(r"[.?!…]$", w["w"]):
+            out.append(cur); cur = []
+    if cur:
+        out.append(cur)
+    return out
+
+_EXPANDE = {"dele": ["de", "ele"], "dela": ["de", "ela"], "deles": ["de", "eles"], "pro": ["para", "o"],
+            "pra": ["para"], "pros": ["para", "os"], "pras": ["para", "as"], "ta": ["esta"], "to": ["estou"],
+            "num": ["em", "um"], "numa": ["em", "uma"], "no": ["em", "o"], "na": ["em", "a"]}
+
+def _exp(toks):
+    """Tokens com contrações abertas ("dele" = "de ele", "pro" = "para o") para comparar tentativas."""
+    out = []
+    for t in toks:
+        out += _EXPANDE.get(t, [t])
+    return out
+
+def _cobertura(ta, tb):
+    """Quanto da tentativa ta aparece, na ordem, em tb (0..1)."""
+    if not ta or not tb:
+        return 0.0
+    m = difflib.SequenceMatcher(None, ta, tb, autojunk=False)
+    return sum(b.size for b in m.get_matching_blocks()) / len(ta)
+
+def _sim(a, b):
+    return difflib.SequenceMatcher(None, a, b).ratio() if a and b else 0.0
+
+def limpar_tentativas(words, janela=25.0):
+    """Marca as palavras de tentativas abandonadas (a pessoa errou e refez). Devolve (manter[bool], removidos).
+    1) recomeço: um pedaço falado parecido com o COMEÇO de um pedaço seguinte (até 25 s depois) é tentativa;
+       sai ele e tudo entre ele e o recomeço (quando o recomeço vem em até 15 s);
+    2) gagueira/recomeço no meio da frase: "pro seu, pro seu marido" -> fica só o segundo "pro seu";
+    3) pedaço que é só o começo de uma frase falada logo depois ("Esse sérum..." / "Esse sérum é incrível")."""
+    n = len(words)
+    toks = [norm(w["w"]) for w in words]
+    manter = [True] * n
+    removidos = []
+    un = [[i for i in u if toks[i]] for u in _unidades(words)]
+    un = [u for u in un if u]
+    def tirar(i0, i1, motivo):
+        if i1 <= i0:
+            return
+        for k in range(i0, i1):
+            manter[k] = False
+        removidos.append({"s": words[i0]["s"], "e": words[i1 - 1]["e"], "motivo": motivo,
+                          "texto": " ".join(w["w"] for w in words[i0:i1])})
+    # 0) frase inventada pelo Whisper no silêncio (cache antigo pode ter): sai sempre
+    for a, ua in enumerate(un):
+        txt = " ".join(words[i]["w"] for i in ua)
+        dur = words[ua[-1]]["e"] - words[ua[0]]["s"]
+        ps = [words[i].get("p", 1.0) for i in ua]
+        antes = words[ua[0]]["s"] - words[ua[0] - 1]["e"] if ua[0] > 0 else 99
+        depois = words[ua[-1] + 1]["s"] - words[ua[-1]]["e"] if ua[-1] + 1 < n else 99
+        isolada = antes >= 1.0 and depois >= 1.0
+        if len(ua) <= 8 and ALUCINACOES.search(txt):
+            tirar(ua[0], ua[-1] + 1, "frase inventada pela transcrição")
+        elif 2 <= len(ua) <= 4 and isolada and (dur / len(ua) < 0.13 or sum(ps) / len(ps) < 0.5):
+            # ninguém fala 2+ palavras em 0,1 s: é ruído que o Whisper "leu" ("Próximo dia." em 0,06 s)
+            tirar(ua[0], ua[-1] + 1, "frase inventada pela transcrição")
+    # 1) recomeços entre pedaços
+    for a, ua in enumerate(un):
+        if not manter[ua[0]]:
+            continue
+        ta = [toks[i] for i in ua]
+        fim_txt = words[ua[-1]]["w"]
+        completa = bool(re.search(r"[.?!]$", fim_txt)) and not fim_txt.endswith(("...", "…")) and len(ta) >= 7
+        for b in range(a + 1, min(len(un), a + 10)):
+            ub = un[b]
+            if words[ub[0]]["s"] - words[ua[0]]["s"] > janela:
+                break
+            seguinte = [toks[i] for u in un[b:b + 4] for i in u]
+            tb = [toks[i] for i in ub]
+            if len(ta) == 1:
+                eh = False   # palavra solta repetida ("falso, falso") não é erro
+            elif completa:
+                eh = _sim(ta, tb) >= 0.8 or (_sim(ta, seguinte[:len(ta)]) >= 0.85)
+            else:
+                mesmo_inicio = ta[0] == seguinte[0] or (len(ta) > 1 and len(seguinte) > 1 and ta[1] == seguinte[1])
+                eh = (mesmo_inicio and _sim(ta, seguinte[:len(ta) + 1]) >= 0.6) or _sim(ta, tb) >= 0.75
+            if eh:
+                # fala de verdade entre a tentativa e o refazer (> 2 palavras de outro assunto) = não é tentativa
+                meio = [toks[i] for u in un[a + 1:b] if manter[u[0]] for i in u
+                        if not (len(u) > 1 and toks[u[0]] == ta[0])]
+                if len(meio) > 2:
+                    break
+                fim = ub[0] if words[ub[0]]["s"] - words[ua[0]]["s"] <= 15 else ua[-1] + 1
+                tirar(ua[0], fim, "tentativa repetida")
+                break
+    # 1c) tentativa errada que foi refeita bem depois (até 75 s): mesma abertura ("Que seja ...") e quase todas as
+    #     palavras dela reaparecem, na ordem, numa fala seguinte. Ex. real: "Que seja pancada e difícil dele não"
+    #     ... "Que seja um presentaço. E difícil de ele não gostar?" -> fica só a última.
+    for a, ua in enumerate(un):
+        if not manter[ua[0]]:
+            continue
+        ta = _exp([toks[i] for i in ua])
+        if len(ta) < 5:
+            continue
+        for b in range(a + 1, len(un)):
+            ub = un[b]
+            if words[ub[0]]["s"] - words[ua[-1]]["e"] > 75:
+                break
+            if not manter[ub[0]]:
+                continue
+            seg = _exp([toks[i] for u in un[b:b + 4] if manter[u[0]] for i in u])
+            if seg[:2] != ta[:2]:
+                continue
+            seg = seg[:len(ta) + 6]
+            # entre a tentativa e o refazer não pode ter outra fala de verdade (só silêncio ou outras tentativas)
+            meio = [t for u in un[a + 1:b] if manter[u[0]] for t in _exp([toks[i] for i in u])[:99]
+                    if _exp([toks[i] for i in u])[:2] != ta[:2]]
+            if len(meio) <= 2 and _cobertura(ta, seg) >= 0.7 and len(seg) >= len(ta) - 1:
+                tirar(ua[0], ua[-1] + 1, "tentativa refeita depois")
+                break
+    # 1b) palavra solta, isolada por pausas (a pessoa começou e parou): "Quer ... [pausa] ... Quer presentear"
+    for a, ua in enumerate(un):
+        if len(ua) != 1 or not manter[ua[0]]:
+            continue
+        i = ua[0]; t = toks[i]
+        antes = words[i]["s"] - words[i - 1]["e"] if i > 0 else 99
+        depois = words[i + 1]["s"] - words[i]["e"] if i + 1 < n else 99
+        if words[i]["w"].endswith("!") or antes < 0.6 or depois < 0.6 or t in PALAVRAS_PROTEGIDAS or t in CONECTIVOS or t in EXPRESSOES_SURPRESA:
+            continue
+        prox = words[i + 1] if i + 1 < n else None
+        if (prox and depois <= 4.0 and not re.search(r"[.?!,…]$", words[i]["w"])
+                and prox["w"][:1].islower() and toks[i + 1] != t):
+            # o Whisper deu à palavra o tempo errado, mas ela começa a frase seguinte (o texto continua em
+            # minúscula: "Quer" ... "presentear o seu marido?"). Fica, encostada na frase dela.
+            words[i]["e"] = round(prox["s"] - 0.03, 3)
+            words[i]["s"] = round(prox["s"] - 0.3, 3)
+            continue
+        tirar(i, i + 1, "palavra solta (começou e parou)")
+    # 2) recomeço dentro do pedaço (sem pausa): "você vai, você vai amar"
+    i = 0
+    while i < n:
+        achou = False
+        if manter[i]:
+            for L in (5, 4, 3, 2):
+                for d in range(L, 9):
+                    j = i + d
+                    if j + L > n or not all(manter[k] for k in range(i, j + L)):
+                        continue
+                    if words[j]["s"] - words[i]["s"] > 6:
+                        break
+                    # só dentro da mesma frase: fim de frase (. ? !) ou pausa longa no meio = frases diferentes
+                    if any(re.search(r"[.?!…]$", words[k]["w"]) or words[k + 1]["s"] - words[k]["e"] >= 0.6
+                           for k in range(i, j)):
+                        break
+                    if toks[i:i + L] == toks[j:j + L] and not (set(toks[i:i + L]) <= PALAVRAS_PROTEGIDAS):
+                        tirar(i, j, "recomeço no meio da frase"); achou = True; break
+                if achou:
+                    break
+        i = i + 1
+    removidos.sort(key=lambda r: r["s"])
+    return manter, removidos
+
+def limpar(tr):
+    """Transcrição -> (palavras mantidas, removidos, frases limpas). Usado no plano E na prévia de ganchos/CTAs,
+    para os dois enxergarem a MESMA fala (sem as tentativas erradas)."""
+    words = tr.get("palavras") or []
+    if tr.get("versao", 1) < 2 or not words:
+        return words, [], tr.get("frases") or []
+    manter, removidos = limpar_tentativas(words)
+    kept = [w for w, m in zip(words, manter) if m]
+    return kept, removidos, frases_das_palavras(kept)
+
 def detect_capa(video, max_t=0.6, limiar=0.30):
     """Se o bruto abre com um take curto (corte de cena nos primeiros ~0.6 s), devolve esse take como capa."""
     r = subprocess.run(["ffmpeg", "-v", "info", "-t", str(max_t), "-i", video, "-vf",
@@ -308,8 +643,32 @@ def plan(video, use_transcript=True, pad_in=0.06, pad_out=0.12):
     tr_path, plan_path, _ = paths(video)
     total = duration(video)
     removed = []
-    if use_transcript and os.path.exists(tr_path):
-        tr = json.load(open(tr_path))
+    tr = json.load(open(tr_path)) if use_transcript and os.path.exists(tr_path) else {}
+    if tr.get("versao", 1) >= 2 and tr.get("palavras"):
+        # palavra a palavra: tira as tentativas erradas (fica a última) e corta as pausas entre as falas
+        kept_w, removed, _ = limpar(tr)
+        todas = tr["palavras"]
+        pos = {id(w): k for k, w in enumerate(todas)}
+        keep, cur = [], None
+        apagadas = [(r["s"], r["e"]) for r in removed]
+        for w in kept_w:
+            buraco = cur and any(cur["e"] - 0.01 <= a and b <= w["s"] + 0.01 for a, b in apagadas)
+            if cur and not buraco and w["s"] - cur["e"] < 0.35:
+                cur["e"] = w["e"]; cur["texto"] += " " + w["w"]
+            else:
+                cur = {"s": w["s"], "e": w["e"], "texto": w["w"], "_i0": pos[id(w)]}
+                keep.append(cur)
+            cur["_i1"] = pos[id(w)]
+        # vizinho apagado (tentativa errada): a folga do corte não pode entrar nele
+        for p in keep:
+            i0, i1 = p.pop("_i0"), p.pop("_i1")
+            antes = todas[i0 - 1] if i0 > 0 else None
+            depois = todas[i1 + 1] if i1 + 1 < len(todas) else None
+            if depois is not None and any(r["s"] <= depois["s"] <= r["e"] for r in removed):
+                p["limite_fim"] = round(depois["s"] + 0.04, 3)
+            if antes is not None and any(r["s"] <= antes["e"] <= r["e"] for r in removed):
+                p["limite_ini"] = round(antes["e"] - 0.04, 3)
+    elif use_transcript and tr:
         if tr.get("frases"):
             ph = [dict(f, tokens=[norm(x) for x in f["texto"].split() if norm(x)]) for f in tr["frases"]]
             ph = merge_close(ph)
@@ -325,12 +684,19 @@ def plan(video, use_transcript=True, pad_in=0.06, pad_out=0.12):
     else:
         keep = silence_segments(video)
     segs = []
-    for p in keep:
+    for k, p in enumerate(keep):
         s, e = max(0, p["s"] - pad_in), min(total, p["e"] + pad_out)
-        if segs and s - segs[-1]["e"] < 0.08:      # emenda trechos colados
-            segs[-1]["e"] = e; segs[-1]["texto"] += " " + p["texto"]
+        if p.get("limite_fim") is not None:
+            e = max(p["e"], min(e, p["limite_fim"]))
+        if p.get("limite_ini") is not None:
+            s = min(p["s"], max(s, p["limite_ini"]))
+        if segs and s - segs[-1]["e"] < 0.08 and "limite_fim" not in segs[-1]:      # emenda trechos colados
+            segs[-1]["e"] = max(segs[-1]["e"], e); segs[-1]["texto"] += " " + p["texto"]
+            for kk in ("limite_fim",):
+                if kk in p: segs[-1][kk] = p[kk]
         else:
-            segs.append({"s": round(s, 3), "e": round(e, 3), "texto": p["texto"]})
+            segs.append({"s": round(s, 3), "e": round(e, 3), "texto": p["texto"],
+                         **{kk: p[kk] for kk in ("limite_fim", "limite_ini") if kk in p}})
     # zoom em cortes: alterna 1.0 / 1.15 a cada ~8-15s de vídeo final, nunca em trecho < 1.2s
     t_out, last_zoom_at, zoomed = 0.0, -99, False
     for sg in segs:
@@ -341,8 +707,8 @@ def plan(video, use_transcript=True, pad_in=0.06, pad_out=0.12):
         t_out += dur
     # REAÇÃO DE SURPRESA (antes "uau"): categoria, não palavra. Ver detectar_surpresas().
     momentos_surpresa = []
-    if use_transcript and os.path.exists(tr_path):
-        momentos_surpresa = detectar_surpresas(video, json.load(open(tr_path)).get("frases", []))
+    if tr:
+        momentos_surpresa = detectar_surpresas(video, tr.get("frases", []))
     data = {
         "fonte": os.path.basename(video),
         # UAU NA FRENTE é OPCIONAL (decisão do Eduardo): só liga se a pessoa pedir para ESTE vídeo.
