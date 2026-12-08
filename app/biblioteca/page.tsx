@@ -58,6 +58,7 @@ function UploadDialog({ open, onOpenChange }: { open: boolean; onOpenChange: (o:
   const { estilos } = useEstilos();
   const [estiloId, setEstiloId] = React.useState("clean");
   const [unboxing, setUnboxing] = React.useState(false);
+  const [meio, setMeio] = React.useState(0);   // versões a mais abrindo com trechos fortes do meio (0 = desligado)
   const [comb, setComb] = React.useState<Combinacoes>({ automatico: true, hooks: [], ctas: [] });
   const [headline, setHeadline] = React.useState<HeadlineCfg>(HEADLINE_PADRAO);
   const [drag, setDrag] = React.useState(false);
@@ -158,7 +159,7 @@ function UploadDialog({ open, onOpenChange }: { open: boolean; onOpenChange: (o:
     if (modoReal) {
       escolhas.current = {
         produto: prod ? { id: prod.id, nome: prod.nome } : null,
-        opcoes: { surpresa: unboxing, estilo_id: estiloId, combinacoes: combFinal, headline },
+        opcoes: { surpresa: unboxing, estilo_id: estiloId, combinacoes: combFinal, headline, ganchos_do_meio: meio },
       };
       try {
         const gravando = subindo.map((e) => { const p = mandarVideo(e.id, false); pendentes.current.set(e.id, p); return p; });
@@ -269,6 +270,24 @@ function UploadDialog({ open, onOpenChange }: { open: boolean; onOpenChange: (o:
               <p className="mt-1 text-xs text-muted-foreground">Opcional. O editor acha o momento de espanto pela fala (“uau”, “caraca”, “meu deus”, “não acredito”…), pelo tom de voz e pela expressão. Desligado, ele só sugere uma versão alternativa.</p>
             </div>
             <Switch checked={unboxing} onCheckedChange={setUnboxing} />
+          </div>
+          <div className="grid gap-2">
+            <div className="flex items-start justify-between gap-4">
+              <div>
+                <Label>Mais versões com ganchos do meio</Label>
+                <p className="mt-1 text-xs text-muted-foreground">Opcional. O editor acha sozinho os trechos fortes da apresentação (um “uau”, o preço, um benefício que surpreende) e faz versões que já abrem com cada um deles. Depois vem a apresentação inteira e a CTA. Não precisa marcar nada.</p>
+              </div>
+              <Switch checked={meio > 0} onCheckedChange={(on) => setMeio(on ? 3 : 0)} />
+            </div>
+            {meio > 0 && (
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="text-xs text-muted-foreground">Até</span>
+                {[1, 2, 3, 4, 5].map((n) => (
+                  <button key={n} onClick={() => setMeio(n)} className={cn("rounded-full border px-3 py-1 text-xs font-medium transition-colors", meio === n ? "border-primary bg-primary text-primary-foreground" : "bg-card hover:bg-accent")}>{n}</button>
+                ))}
+                <span className="text-xs text-muted-foreground">versão(ões) a mais por vídeo</span>
+              </div>
+            )}
           </div>
         </div>
 

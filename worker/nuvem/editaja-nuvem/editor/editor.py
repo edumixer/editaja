@@ -413,6 +413,7 @@ def is_retake(a, b):
 
 # ---------------------------------------------------------------- TENTATIVAS REPETIDAS (regra fixa: fica só a última)
 CONECTIVOS = {"entao", "e", "ai", "mas", "porque", "que", "tipo", "olha", "gente"}
+NOVA_ORACAO = {"porque", "pois", "que", "mas", "quando", "como", "se", "e", "entao", "tambem", "inclusive"}
 PALAVRAS_PROTEGIDAS = {"falso", "falsa", "fake", "original", "muito", "nao", "sim"}   # repetição proposital ("falso, falso")
 
 def _unidades(words, pausa=0.3):
@@ -607,17 +608,24 @@ def limpar_tentativas(words, janela=25.0, voz=None):
         rb = _radicais(seguinte[:len(ta) + 10])
         comum = len(ra & rb); ov = comum / len(ra)
         ultima = words[ua[-1]]["w"]
-        pendurada = toks[ua[-1]] in PENDURADAS or not re.search(r"[.?!]$", ultima)
+        # pendurada = a última palavra deixa a frase no ar ("... e", "... de"). ANTES também valia "sem pontuação",
+        # mas os pedaços são quebrados em pausas de 0,3 s: no meio de qualquer frase longa o pedaço fica sem ponto, e
+        # quando a fala seguinte repetia o nome do produto ("Saint-Germain", "relógio") o pedaço era apagado como
+        # "tentativa". Era isso que cortava palavras no fim das falas (relato de 08/12, ~0:20 do vídeo).
+        pendurada = toks[ua[-1]] in PENDURADAS
         ps = [words[i].get("p", 1.0) for i in ua[-2:]]
         enchimento = (any(toks[i] in ENCHIMENTO for i in ua[-3:])
                       or any(toks[i] in ENCHIMENTO for u in un[a + 1:b] for i in u))
         fim_a = words[ua[-1]]["e"]
-        sinal = (enchimento
-                 or _ruido_sem_palavra(words, voz, fim_a, min(words[ub[0]]["s"], fim_a + 3.0)) >= 0.2
-                 or (sum(ps) / len(ps) < 0.45))
+        ruido = _ruido_sem_palavra(words, voz, fim_a, min(words[ub[0]]["s"], fim_a + 3.0)) >= 0.2
+        chutada = sum(ps) / len(ps) < 0.45       # transcrição insegura sozinha é sinal fraco (nome de marca também é)
+        sinal = enchimento or ruido or (chutada and ov >= 0.6)
         completa = re.search(r"[.?!]$", ultima) and len(ta) >= 3 and toks[ua[-1]] not in PENDURADAS
         if completa and not enchimento:
             continue          # frase inteira e sem "blá blá": pode ser gancho/CTA alternativo, não é tentativa
+        # a fala seguinte precisa RECOMEÇAR a ideia (vir depois de uma parada de verdade), não só continuar a frase
+        if gap < 0.45 and not (enchimento or ruido):
+            continue
         if (comum >= 2 and ov >= 0.5 and (sinal or pendurada)) or (comum >= 1 and ov >= 0.3 and sinal and len(ta) <= 10):
             fim = ub[0]       # sai a tentativa e o "blá blá" entre ela e o recomeço
             tirar(ua[0], fim, "tentativa refeita com outras palavras")
@@ -645,6 +653,12 @@ def limpar_tentativas(words, janela=25.0, voz=None):
             words[i]["e"] = round(prox["s"] - 0.03, 3)
             words[i]["s"] = round(prox["s"] - 0.3, 3)
             continue
+        # palavra que FECHA a frase ("... de cair o queixo. [pausa] Lindo." / "... é. [pausa] Maravilhoso.") é fala
+        # de verdade: só sai se a pessoa recomeçar com ela logo depois, se ela deixa a frase no ar ou se é chute
+        recomeca = any(toks[k] == t for k in range(i + 1, min(n, i + 4)) if words[k]["s"] - words[i]["e"] <= 4.0)
+        if (re.search(r"[.?!…]$", words[i]["w"]) and not recomeca and t not in PENDURADAS
+                and words[i].get("p", 1.0) >= 0.5):
+            continue
         tirar(i, i + 1, "palavra solta (começou e parou)")
     # 2) recomeço dentro do pedaço (sem pausa): "você vai, você vai amar"
     i = 0
@@ -662,6 +676,10 @@ def limpar_tentativas(words, janela=25.0, voz=None):
                     if any(re.search(r"[.?!…]$", words[k]["w"]) or words[k + 1]["s"] - words[k]["e"] >= 0.6
                            for k in range(i, j)):
                         break
+                    # entre a 1ª vez e a repetição, conectivo que abre outra oração ("relógio da Saint-Germain
+                    # PORQUE o relógio da Saint-Germain é lindo") = repetição proposital, não recomeço (relato 08/12)
+                    if set(toks[i + L:j]) & NOVA_ORACAO:
+                        continue
                     if toks[i:i + L] == toks[j:j + L] and not (set(toks[i:i + L]) <= PALAVRAS_PROTEGIDAS) \
                             and not _contraste(toks[i:j], toks[j:j + (j - i) + 2]):
                         tirar(i, j, "recomeço no meio da frase"); achou = True; break
@@ -721,7 +739,8 @@ def detectar_surpresas(video, frases, nota_min=1.5):
         t = norm(f["texto"].replace(" ", ""))
         palavras = [norm(w) for w in f["texto"].split() if norm(w)]
         nota, motivos = 0.0, []
-        expr = next((x for x in EXPRESSOES_SURPRESA if t.startswith(x) or x in t[:24]
+        # dentro do texto colado só expressões longas: "eita" casava com "aprovEITA" (relato de 08/12)
+        expr = next((x for x in EXPRESSOES_SURPRESA if t.startswith(x) or (len(x) >= 7 and x in t[:24])
                      or any(w == x for w in palavras[:4])), None)
         if expr:
             nota += 1.5; motivos.append(f"fala de espanto ({expr})")

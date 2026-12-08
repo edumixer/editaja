@@ -254,6 +254,93 @@ def _sem_ponto(t):
     return re.sub(r"[\s.…]+$", "", (t or "").strip())
 
 
+# ---------------------------------------------------------------- headline automática CURTA (relato de 08/12)
+# Antes a headline automática era o gancho falado inteiro ("Quem pagou esse preço nesse relógio da Saint-Germain vai
+# dar pulo de ódio, porque ele tá num precinho de final de ano de cair o queixo"): grande demais e só repetia a fala.
+# Agora: com ANTHROPIC_API_KEY o Claude escreve uma chamada curta a partir do gancho + produto + benefício;
+# sem chave, a heurística pega a ideia principal do gancho (1ª oração, sem a chamada "no carrinho laranja").
+HEADLINE_MAX_PALAVRAS = 8
+HEADLINE_MAX_CHARS = 48
+_ABERTURA_VAZIA = re.compile(r"^(gente|olha|olha só|menina|meninas|mulher|nossa|e|então|entao|aí|ai|tipo|bom|"
+                             r"oi|ó|ah)[,!]?\s+", re.I)
+_CHAMADA_FIM = re.compile(r"[,\s]*(e\s+)?(aqui\s+|lá\s+|la\s+)?(no|na|do|da)\s+(carrinho( laranja)?|link|bio|"
+                          r"loja( oficial)?|tiktok shop)\b.*$", re.I)
+_PENDURA_HL = {"e", "de", "do", "da", "dos", "das", "que", "o", "a", "os", "as", "um", "uma", "pra", "para", "com",
+               "no", "na", "nos", "nas", "nesse", "nessa", "esse", "essa", "desse", "dessa", "seu", "sua", "meu",
+               "minha", "mais", "muito", "por", "pelo", "pela", "em", "se", "mas", "porque", "vai", "tá", "ta",
+               "é", "eu", "você", "voce", "quem", "ele", "ela", "num", "numa", "aqui"}
+
+
+def _limpar_hl(t):
+    t = re.sub(r"\s+-\s*", "-", " ".join((t or "").split()))      # "Saint -Germain" (Whisper) -> "Saint-Germain"
+    return _sem_ponto(t)
+
+
+def _headline_heuristica(texto):
+    """Ideia principal do gancho, curta: 1ª frase -> 1ª oração (antes de vírgula/"porque"), sem abertura vazia
+    ("gente", "olha") e sem a chamada do fim ("aqui no carrinho laranja"); no máximo 8 palavras, sem terminar
+    pendurada ("... da", "... que")."""
+    t = _limpar_hl(texto)
+    if not t:
+        return ""
+    m = re.match(r"(.+?[.!?…])(\s|$)", t)
+    frase = m.group(1) if m else t
+    pergunta = frase.rstrip().endswith("?")
+    frase = frase.rstrip(" .!?…")
+    oracoes = [o.strip() for o in re.split(r",|;|:| porque | até porque | ate porque | pois | só que | so que ", frase) if o.strip()]
+    hl = next((o for o in oracoes if len(o.split()) >= 3), oracoes[0] if oracoes else frase)
+    hl = _CHAMADA_FIM.sub("", hl).strip() or hl
+    hl = _ABERTURA_VAZIA.sub("", hl).strip() or hl
+    ws = hl.split()
+    if len(ws) > HEADLINE_MAX_PALAVRAS or len(hl) > HEADLINE_MAX_CHARS:
+        ws = ws[:HEADLINE_MAX_PALAVRAS]
+        while len(" ".join(ws)) > HEADLINE_MAX_CHARS and len(ws) > 3:
+            ws.pop()
+        pergunta = False
+    while len(ws) > 3 and re.sub(r"[^\wà-ú]", "", ws[-1].lower()) in _PENDURA_HL:
+        ws.pop()
+    hl = " ".join(ws)
+    hl = hl[:1].upper() + hl[1:]
+    return _sem_ponto(hl + ("?" if pergunta else ""))
+
+
+def _headlines_ia(ganchos, produto, fala):
+    """Uma headline curta para cada gancho, escrita pelo Claude. Devolve lista (mesmo tamanho) ou None."""
+    if not os.environ.get("ANTHROPIC_API_KEY") or not ganchos:
+        return None
+    try:
+        import anthropic
+        lista = "\n".join(f"{i + 1}. {g}" for i, g in enumerate(ganchos))
+        msg = anthropic.Anthropic().messages.create(
+            model=os.environ.get("MODELO_IA", "claude-sonnet-5-5"), max_tokens=800,
+            messages=[{"role": "user", "content":
+                "Você escreve a HEADLINE (texto fixo na tela, no topo) de vídeos de TikTok Shop.\n"
+                f"Produto: {produto or 'não informado'}\n"
+                f"Fala do vídeo (contexto, benefícios reais): {fala[:2000]}\n\n"
+                f"Ganchos falados (um vídeo para cada):\n{lista}\n\n"
+                "Para CADA gancho, escreva uma headline que combine com ele: curta (3 a 7 palavras, no máximo "
+                f"{HEADLINE_MAX_CHARS} caracteres), que desperte curiosidade ou mostre o benefício/oferta. NÃO copie "
+                "nem transcreva a fala; resuma a ideia do gancho com o produto/benefício. Não invente preço, desconto "
+                "ou fato que não está na fala. Não termine com ponto final. Sem emoji e sem hashtag. Se o gancho "
+                "falar de cuidado/alerta, mantenha a palavra 'cuidado'. Português do Brasil.\n"
+                "Responda só JSON: {\"headlines\": [\"...\", ...]} na mesma ordem dos ganchos."}])
+        txt = msg.content[0].text
+        hs = json.loads(txt[txt.index("{"): txt.rindex("}") + 1]).get("headlines") or []
+        hs = [_limpar_hl(h)[:HEADLINE_MAX_CHARS + 12] for h in hs]
+        if len(hs) == len(ganchos) and all(hs):
+            return hs
+    except Exception as e:
+        print("headline por IA falhou:", e)
+    return None
+
+
+def _headlines(ganchos, produto="", fala=""):
+    """Headlines automáticas curtas, uma por gancho (IA se houver chave; senão heurística). Nunca com ponto final."""
+    ganchos = [g for g in ganchos if (g or "").strip()]
+    hs = _headlines_ia(ganchos, produto, fala) or [_headline_heuristica(g) for g in ganchos]
+    return [_sem_ponto(h) for h in hs]
+
+
 def _tempo_final(trechos, t_bruto, vel):
     """Converte um instante do bruto para o instante no vídeo final (depois dos cortes e da velocidade)."""
     acc = 0.0
@@ -437,6 +524,12 @@ def _sobreposicoes(itens):
 # ---------------------------------------------------------------- hooks × CTAs (só o que foi FALADO no vídeo)
 PALAVRAS_CTA = ("link", "carrinho", "clica", "clique", "compra", "comenta", "garante", "corre", "segue", "bio",
                 "aproveita", "promoção", "promocao", "desconto", "cupom", "frete", "pega o seu", "pega a sua")
+# chamada para comprar, com limite de palavra ("segue" não casa com "consegue", "corre" não casa com "correto")
+_RE_CTA = re.compile(
+    r"\b(link|carrinho|clica|clique|clicar|compra|compre|comprar|comenta|comente|garante|garanta|garantir|corre|"
+    r"segue|siga|bio|aproveita|aproveite|aproveitar|promoção|promocao|desconto|cupom|frete|pega o seu|pega a sua|"
+    r"pega já|pede o seu|pede a sua|peça|peca o seu|não perde|nao perde|não deixa pra|nao deixa pra|esgota|esgotar|"
+    r"estoque|oferta|loja|toca aqui|toque aqui|lá embaixo|la embaixo|aqui embaixo|vou deixar)\b")
 PAUSA_ENTRE_TAKES = 1.3   # pausa (s) que separa duas tentativas/alternativas gravadas no mesmo bruto
 MAX_ALTERNATIVAS = int(os.environ.get("MAX_ALTERNATIVAS", "20"))   # teto de segurança de ganchos (e de CTAs) achados sozinhos
 
@@ -506,8 +599,7 @@ def _sem_retakes(blocos):
 
 
 def _tem_cta(texto):
-    t = texto.lower()
-    return any(w in t for w in PALAVRAS_CTA)
+    return bool(_RE_CTA.search(texto.lower()))
 
 
 def _rad(texto):
@@ -545,6 +637,56 @@ def _dividir_ctas(b, frases):
     return [{"s": p[0]["s"], "e": p[-1]["e"], "texto": " ".join(x["texto"] for x in p), "n": len(p)} for p in partes]
 
 
+MAX_CTA_S = 25.0      # uma CTA alternativa dura no máximo isso
+
+
+def _takes_curtos(fs, pausa=0.7):
+    """Quebra uma fala comprida em takes menores: nova parte depois de frase terminada (. ? !) com pausa >= 0,7 s,
+    ou de qualquer pausa >= 1,2 s."""
+    out = []
+    for f in fs:
+        if out:
+            ant = out[-1]; gap = f["s"] - ant["e"]
+            if gap >= 1.2 or (gap >= pausa and re.search(r"[.?!…]$", ant["texto"].strip())):
+                out.append({"s": f["s"], "e": f["e"], "texto": f["texto"], "n": 1}); continue
+            ant["e"] = f["e"]; ant["texto"] += " " + f["texto"]; ant["n"] += 1
+        else:
+            out.append({"s": f["s"], "e": f["e"], "texto": f["texto"], "n": 1})
+    return out
+
+
+def _ctas_do_final(bl, frases, duracao):
+    """CTAs = takes do FIM com chamada (carrinho, garante, aproveita...). Devolve (ctas, índice do 1º bloco de CTA).
+    Relato de 08/12 (vídeo de 213 s com 5 ganchos e 0 CTAs): o corpo e as CTAs ficaram num bloco só (pausas curtas
+    entre elas) que começava ANTES da metade do vídeo, e a regra antiga parava ali sem olhar dentro do bloco. Agora:
+    - fechamento curto sem chamada no fim ("beijo", "tchau", som) é pulado;
+    - bloco comprido (corpo + CTAs colados) é quebrado em takes menores e as CTAs são tiradas do final dele."""
+    ctas, k, i, pulos = [], len(bl), len(bl) - 1, 0
+    while i > 0 and pulos < 2 and not _tem_cta(bl[i]["texto"]) and len(bl[i]["texto"].split()) <= 6:
+        i -= 1; pulos += 1
+    while i > 0:
+        b = bl[i]
+        if b["e"] < duracao * 0.5 or not _tem_cta(b["texto"]):
+            break
+        if b["e"] - b["s"] > MAX_CTA_S or b["s"] < duracao * 0.5:
+            fs = [f for f in frases if f["s"] >= b["s"] - 0.01 and f["e"] <= b["e"] + 0.01]
+            partes = _takes_curtos(fs)
+            j = len(partes) - 1
+            if j > 0 and not _tem_cta(partes[j]["texto"]) and len(partes[j]["texto"].split()) <= 6:
+                j -= 1
+            achou = []
+            while j > 0:   # a parte 0 é sempre corpo
+                p = partes[j]
+                if p["s"] < duracao * 0.5 or p["e"] - p["s"] > MAX_CTA_S or not _tem_cta(p["texto"]):
+                    break
+                achou[:0] = _dividir_ctas(p, frases); j -= 1
+            ctas[:0] = achou
+            break           # o que vem antes deste bloco é corpo
+        ctas[:0] = _dividir_ctas(b, frases)
+        k = i; i -= 1
+    return ctas, k
+
+
 def _heuristica_hooks_ctas(frases, duracao):
     """Sem IA. Jeito que as pessoas gravam: [gancho 1][gancho 2]...[corpo do vídeo][CTA 1][CTA 2]...
     - takes = falas separadas por pausa longa (>= 1,3 s), sem colar frase só porque não tem pontuação;
@@ -558,24 +700,7 @@ def _heuristica_hooks_ctas(frases, duracao):
     if len(bl) < 2:
         return curta(frases[0]), []
     # ---- CTAs (de trás para frente)
-    ctas, k = [], len(bl)
-    for i in range(len(bl) - 1, 0, -1):
-        b = bl[i]
-        if b["s"] < duracao * 0.5 or not _tem_cta(b["texto"]):
-            break
-        if b["e"] - b["s"] > 40.0:
-            # corpo e CTA colados (pausa curta): fica como CTA só o final, a partir da maior pausa dos últimos 30 s
-            fs = [f for f in frases if f["s"] >= max(b["s"], b["e"] - 30.0) - 0.01 and f["e"] <= b["e"] + 0.01]
-            cortes = [(fs[j]["s"] - fs[j - 1]["e"], j) for j in range(1, len(fs))]
-            if not cortes:
-                break
-            j = max(cortes)[1]
-            cauda = {"s": fs[j]["s"], "e": b["e"], "texto": " ".join(f["texto"] for f in fs[j:]), "n": len(fs) - j}
-            if _tem_cta(cauda["texto"]):
-                ctas[:0] = _dividir_ctas(cauda, frases)
-            break
-        ctas[:0] = _dividir_ctas(b, frases)
-        k = i
+    ctas, k = _ctas_do_final(bl, frases, duracao)
     ctas = _sem_retakes(ctas)[:MAX_ALTERNATIVAS]
     resto = bl[:k]                      # tudo antes das CTAs: ganchos + corpo
     # ---- ganchos (do começo)
@@ -647,6 +772,10 @@ def _detectar_hooks_ctas(frases, duracao):
             faixa = lambda a, b: {"texto": " ".join(f["texto"] for f in frases[a:b + 1]), "s": frases[a]["s"], "e": frases[b]["e"]}
             hooks = [faixa(int(x[0]), int(x[1])) for x in d.get("hooks", []) if ok(x)][:MAX_ALTERNATIVAS]
             ctas = [faixa(int(x[0]), int(x[1])) for x in d.get("ctas", []) if ok(x)][:MAX_ALTERNATIVAS]
+            if hooks and not ctas:
+                # IA não marcou CTA: confere pelas pausas/palavras de chamada (CTA colada no corpo passa batido)
+                _h, ctas = _heuristica_hooks_ctas(frases, duracao)
+                ctas = [c for c in ctas if c["s"] > max(h["e"] for h in hooks)]
             if hooks or ctas:
                 return hooks, ctas, "ia"
         except Exception as e:  # cai na heurística
@@ -691,6 +820,137 @@ def _faixa(trechos, x, total, removidos=()):
     return _subtrair(inteira, [(r["s"], r["e"]) for r in removidos or ()]) or inteira
 
 
+# ---------------------------------------------------------------- GANCHOS DO MEIO (pedido de 08/12)
+# Em vez de depender de gancho/meio/CTA gravados separados, o editor acha sozinho trechos FORTES do meio do vídeo
+# (reação "uau", preço, benefício surpreendente, frase de impacto) e faz versões que ABREM com cada um deles; depois
+# vem a apresentação do produto inteira (o trecho continua no lugar dele) e a CTA. Como nos vídeos da Natana que
+# reaproveitam a mesma apresentação com aberturas diferentes. Opcional: opcoes.ganchos_do_meio = quantas versões.
+MEIO_MIN_S, MEIO_MAX_S = 2.0, 9.0
+_RE_FORTE = {
+    "espanto": (2.0, re.compile(r"\b(uau|nossa|caraca|caramba|meu deus|não acredito|nao acredito|socorro|eita|vixe|"
+                                r"que absurdo|surreal|impressionante|chocada|chocado|olha isso|olha só isso|olha que)\b")),
+    "preço": (1.5, re.compile(r"\b(preço|preco|precinho|barato|barata|baratinho|metade do preço|desconto|"
+                              r"r\$|reais|grátis|gratis|de graça|promoção|promocao|custa|paguei)\b")),
+    "benefício": (1.0, re.compile(r"\b(melhor|perfeito|perfeita|incrível|incrivel|lindo|linda|maravilhos[oa]|amei|"
+                                  r"apaixonad[oa]|demais|surpreendeu|resistente|dura|durou|não descasca|nao descasca|"
+                                  r"parece muito mais caro|qualidade|vale (muito )?a pena)\b")),
+    "curiosidade": (1.0, re.compile(r"\b(olha|repara|você sabia|voce sabia|segredo|ninguém|ninguem|nunca|"
+                                    r"primeira vez|isso aqui|presta atenção|viu)\b")),
+}
+_COMECO_FRACO = re.compile(r"^(e|então|entao|aí|ai|porque|pois|mas|que|tipo|também|tambem|inclusive|depois|daí|dai)\b",
+                           re.I)
+
+
+def _nota_meio(texto, dur, surpresa=False):
+    t = texto.lower()
+    nota, motivos = 0.0, []
+    for nome, (peso, rx) in _RE_FORTE.items():
+        if rx.search(t):
+            nota += peso; motivos.append(nome)
+    if surpresa:
+        nota += 1.5; motivos.append("voz/expressão de surpresa")
+    if "!" in texto or "?" in texto:
+        nota += 0.5
+    if _COMECO_FRACO.match(t):
+        nota -= 1.0                     # continua a frase anterior: abre pior sozinho
+    if _tem_cta(texto):
+        nota -= 2.0                     # chamada para comprar é CTA, não gancho
+    if dur < 2.5 or dur > 8.0:
+        nota -= 0.5
+    if re.search(r"\b(" + "|".join(sorted(_PENDURA_HL, key=len, reverse=True)) + r")\W*$", t):
+        nota -= 1.0                     # termina pendurada
+    return nota, motivos
+
+
+def _ganchos_do_meio(frases, hooks, ctas, duracao, n=3, surpresas=(), produto="", nota_min=1.5):
+    """Até n trechos fortes do CORPO (entre o último gancho e a 1ª CTA) para abrir versões alternativas.
+    Cada candidato = 1 a 3 frases seguidas (2 a 9 s). IA (se houver chave) escolhe; senão, nota por palavras fortes
+    (espanto, preço, benefício, curiosidade), reação de surpresa achada pelo áudio, e penalidade para começo
+    "e/então/porque", CTA e final pendurado. Nada inventado: só fala real, com os tempos dela."""
+    if n <= 0 or not frases:
+        return []
+    ini = max([h["e"] for h in hooks if not h.get("meio")] or [frases[0]["e"]]) + 0.3
+    fim = min([c["s"] for c in ctas] or [duracao]) - 0.3
+    corpo = [f for f in frases if f["s"] >= ini and f["e"] <= fim]
+    if len(corpo) < 3:
+        return []
+    cands = []
+    for i in range(len(corpo)):
+        for j in range(i, min(i + 3, len(corpo))):
+            s, e = corpo[i]["s"], corpo[j]["e"]
+            if e - s > MEIO_MAX_S:
+                break
+            if j > i and corpo[j]["s"] - corpo[j - 1]["e"] > 0.8:
+                break                    # pausa longa no meio: já são falas separadas
+            if e - s < MEIO_MIN_S:
+                continue
+            texto = " ".join(f["texto"] for f in corpo[i:j + 1])
+            surp = any(m["s"] < corpo[i]["e"] and m["e"] > s for m in surpresas or ())
+            # o gancho precisa COMEÇAR forte: nota da 1ª frase + metade do que as seguintes somam
+            n1, mot = _nota_meio(corpo[i]["texto"], max(e - s, MEIO_MIN_S + 0.6), surp)
+            resto = _nota_meio(" ".join(f["texto"] for f in corpo[i + 1:j + 1]), 3.0)[0] if j > i else 0.0
+            nota = n1 + 0.5 * max(0.0, resto) - 0.3 * (j - i) - (0.5 if e - s < 2.5 or e - s > 8.0 else 0.0)
+            cands.append({"s": s, "e": e, "texto": texto, "nota": round(nota, 2), "motivos": mot})
+    escolhidos = None
+    if os.environ.get("ANTHROPIC_API_KEY") and cands:
+        escolhidos = _ganchos_do_meio_ia(corpo, n, produto)
+    if escolhidos is None:
+        escolhidos = []
+        for c in sorted(cands, key=lambda c: (-c["nota"], c["e"] - c["s"])):
+            if c["nota"] < nota_min:
+                break
+            if any(c["s"] < x["e"] + 0.3 and c["e"] > x["s"] - 0.3 for x in escolhidos):
+                continue                 # longe dos já escolhidos (aberturas diferentes)
+            escolhidos.append(c)
+            if len(escolhidos) >= n:
+                break
+    return [{"texto": c["texto"], "s": c["s"], "e": c["e"], "meio": True, "motivos": c.get("motivos", [])}
+            for c in sorted(escolhidos, key=lambda c: c["s"])]
+
+
+def _ganchos_do_meio_ia(corpo, n, produto=""):
+    try:
+        import anthropic
+        linhas = "\n".join(f"{i}: [{f['s']:.1f}-{f['e']:.1f}] {f['texto']}" for i, f in enumerate(corpo))
+        msg = anthropic.Anthropic().messages.create(
+            model=os.environ.get("MODELO_IA", "claude-sonnet-5-5"), max_tokens=800,
+            messages=[{"role": "user", "content":
+                f"Este é o MEIO (apresentação do produto) de um vídeo de TikTok Shop. Produto: {produto or 'não informado'}.\n"
+                "Uma frase por linha (índice: [início-fim] texto).\n\n" + linhas + "\n\n"
+                f"Escolha até {n} trechos que funcionariam como GANCHO DE ABERTURA do vídeo (os 2 primeiros segundos "
+                "que prendem a pessoa): reação de surpresa ('uau', 'nossa'), preço/oferta, benefício surpreendente, "
+                "frase de impacto ou curiosidade. Cada trecho = 1 a 3 frases SEGUIDAS, de 2 a 9 segundos, que façam "
+                "sentido sozinhas (não começar com 'e/então/porque', não terminar no meio da ideia). Trechos "
+                "diferentes entre si. Não escolha chamada para comprar (CTA). Se nada servir, lista vazia.\n"
+                "Responda só JSON: {\"trechos\": [[i_ini, i_fim], ...]}"}])
+        txt = msg.content[0].text
+        d = json.loads(txt[txt.index("{"): txt.rindex("}") + 1])
+        out = []
+        for a, b in d.get("trechos", [])[:n]:
+            a, b = int(a), int(b)
+            if 0 <= a <= b < len(corpo) and corpo[b]["e"] - corpo[a]["s"] <= MEIO_MAX_S + 3:
+                out.append({"s": corpo[a]["s"], "e": corpo[b]["e"], "motivos": ["escolhido pela IA"],
+                            "texto": " ".join(f["texto"] for f in corpo[a:b + 1])})
+        return out
+    except Exception as e:
+        print("ganchos do meio por IA falharam:", e)
+        return None
+
+
+def _so_o_corpo(corpo, hooks, ctas, duracao):
+    """A gravação é [ganchos][corpo][CTAs]. O que sobrou ENTRE os ganchos (tentativa de gancho não marcada, comentário
+    entre um take e outro) ou ENTRE as CTAs não é corpo: antes ia para o começo/fim de todas as versões.
+    Só vale quando os ganchos estão no começo e as CTAs no fim (o jeito normal de gravar)."""
+    hooks = [h for h in hooks if not h.get("meio")]
+    if len(hooks) > 1 and min(h["s"] for h in hooks) < duracao * 0.35:
+        fim_h = max(h["e"] for h in hooks) + FOLGA_FIM
+        corpo = [t for t in corpo if t["s"] >= fim_h - 0.05]
+    if len(ctas) > 1 and min(c["s"] for c in ctas) > duracao * 0.5:
+        ini_c = min(c["s"] for c in ctas) - FOLGA_INI
+        corpo = [t for t in corpo if t["e"] <= ini_c + 0.05]
+    return corpo
+
+
 def _resolver(frases, lista):
     out = []
     for t in lista or []:
@@ -698,12 +958,14 @@ def _resolver(frases, lista):
             continue
         faixa = (t["s"], t["e"]) if t.get("s") is not None and t.get("e") is not None else _casar_texto(frases, t["texto"])
         if faixa:
-            out.append({"texto": t["texto"].strip(), "s": float(faixa[0]), "e": float(faixa[1])})
+            out.append({"texto": t["texto"].strip(), "s": float(faixa[0]), "e": float(faixa[1]),
+                        **({"meio": True} if t.get("meio") else {})})
     return out
 
 
-def _combinacoes(plano, frases, comb, duracao, deteccao=None):
-    """Devolve ([(rotulo, hook_idx, cta_idx, trechos)], hooks, ctas). Sem ganchos/CTAs múltiplos, só o vídeo normal."""
+def _combinacoes(plano, frases, comb, duracao, deteccao=None, meio=0, surpresas=(), produto=""):
+    """Devolve ([(rotulo, hook_idx, cta_idx, trechos)], hooks, ctas). Sem ganchos/CTAs múltiplos, só o vídeo normal.
+    meio = quantas versões a mais abrindo com trechos fortes do meio (ganchos do meio); 0 = desligado."""
     comb = comb or {}
     if comb.get("automatico", True):
         if (deteccao or {}).get("status") == "pronta":
@@ -712,10 +974,16 @@ def _combinacoes(plano, frases, comb, duracao, deteccao=None):
             hooks, ctas, _ = _detectar_hooks_ctas(frases, duracao)
     else:
         hooks, ctas = _resolver(frases, comb.get("hooks")), _resolver(frases, comb.get("ctas"))
+    if meio and not any(h.get("meio") for h in hooks):
+        if not hooks:            # nenhum gancho marcado: o começo do vídeo é o gancho original
+            hooks = [dict(x) for x in _detectar_hooks_ctas(frases, duracao)[0][:1]]
+        hooks = hooks + _ganchos_do_meio(frases, hooks, ctas, duracao, meio, surpresas, produto)
     if len(hooks) <= 1 and len(ctas) <= 1:
         return [(None, None, None, plano["trechos"])], hooks, ctas
-    faixas = [(x["s"] - FOLGA_INI, x["e"] + FOLGA_FIM) for x in hooks + ctas]
+    # gancho do meio NÃO sai do corpo: ele abre o vídeo e aparece de novo no lugar dele na apresentação
+    faixas = [(x["s"] - FOLGA_INI, x["e"] + FOLGA_FIM) for x in hooks + ctas if not x.get("meio")]
     corpo = _subtrair(plano["trechos"], faixas)
+    corpo = _so_o_corpo(corpo, hooks, ctas, duracao)
     hs, cs = list(enumerate(hooks)) or [(None, None)], list(enumerate(ctas)) or [(None, None)]
     if _modo_combinacoes(comb, len(hs), len(cs)) == "pares":
         # cada gancho e cada CTA aparecem pelo menos uma vez: 9 ganchos x 9 CTAs = 9 vídeos (G1+C1, G2+C2...)
@@ -727,7 +995,12 @@ def _combinacoes(plano, frases, comb, duracao, deteccao=None):
     for (i, h), (j, c) in pares:
         rem = plano.get("removidos") or []
         tr = (_faixa(plano["trechos"], h, duracao, rem) if h else []) + corpo + (_faixa(plano["trechos"], c, duracao, rem) if c else [])
-        rot = " + ".join(x for x in (f"Gancho {i + 1}" if h and len(hooks) > 1 else "", f"CTA {j + 1}" if c and len(ctas) > 1 else "") if x)
+        nome_h = ""
+        if h and h.get("meio"):
+            nome_h = f"Gancho do meio {sum(1 for x in hooks[:i + 1] if x.get('meio'))}"
+        elif h and len(hooks) > 1:
+            nome_h = f"Gancho {sum(1 for x in hooks[:i + 1] if not x.get('meio'))}"
+        rot = " + ".join(x for x in (nome_h, f"CTA {j + 1}" if c and len(ctas) > 1 else "") if x)
         saida.append((rot, i, j, tr))
     return saida, hooks, ctas
 
@@ -751,7 +1024,8 @@ def _versoes_em_paralelo(db, v, combos, hooks, ctas, produto_id):
     modo = _modo_combinacoes(v.get("combinacoes") or (v.get("opcoes") or {}).get("combinacoes"),
                              max(1, len(hooks)), max(1, len(ctas)))
     fixas = {"automatico": False, "modo": modo,
-             "hooks": [{"id": f"h{i + 1}", "texto": x["texto"], "s": x["s"], "e": x["e"]} for i, x in enumerate(hooks)],
+             "hooks": [{"id": f"h{i + 1}", "texto": x["texto"], "s": x["s"], "e": x["e"], **({"meio": True} if x.get("meio") else {})}
+                       for i, x in enumerate(hooks)],
              "ctas": [{"id": f"c{i + 1}", "texto": x["texto"], "s": x["s"], "e": x["e"]} for i, x in enumerate(ctas)]}
     criados = []
     try:
@@ -892,7 +1166,9 @@ def editar(video_id: str):
             else:
                 texto = _sem_ponto(v.get("headline") or hl.get("texto") or "")
                 if not texto and modo == "auto" and frases:
-                    texto = _sem_ponto(frases[0]["texto"])
+                    # automática: chamada CURTA a partir do gancho (não a frase falada inteira)
+                    texto = _headlines([frases[0]["texto"]], produto.get("nome") or v.get("produto") or "",
+                                       " ".join(f["texto"] for f in frases))[0]
                 tit.update(texto=texto, ativo=bool(texto))
                 x, y = v.get("headline_x", hl.get("x")), v.get("headline_y", hl.get("y"))
                 if x is not None: tit["x"] = float(x)
@@ -907,11 +1183,16 @@ def editar(video_id: str):
                             or perfil_estilo.get("surpresa_no_inicio", perfil_estilo.get("uau_no_inicio")) in (True, "sempre"))
             if plano.get("momentos_surpresa") and not surpresa:
                 _status(db, video_id, surpresas=plano["momentos_surpresa"][:3])   # só sugere na Aprovação
+            n_meio = int(opcoes.get("ganchos_do_meio") or 0) if not v.get("origem_id") else 0
             combos, ganchos, _ctas = _combinacoes(plano, frases, v.get("combinacoes") or opcoes.get("combinacoes"),
-                                                  plano["duracao_original"], v.get("deteccao"))
+                                                  plano["duracao_original"], v.get("deteccao"), meio=min(n_meio, 6),
+                                                  surpresas=plano.get("momentos_surpresa") or (),
+                                                  produto=produto.get("nome") or v.get("produto") or "")
             # headline automática: cada versão usa o SEU gancho falado (não o primeiro da gravação)
             hl_auto = (modo == "auto" and v.get("headline_ativa") is not False
                        and not (v.get("headline") or hl.get("texto") or "").strip())
+            heads = (_headlines([g["texto"] for g in ganchos], produto.get("nome") or v.get("produto") or "",
+                                " ".join(f["texto"] for f in frases)) if hl_auto and ganchos else [])
             if v.get("origem_id"):   # refazendo UMA versão (recusada): só a combinação dela
                 combos = [c for c in combos if c[1] == v.get("hook_idx") and c[2] == v.get("cta_idx")][:1] or combos[:1]
             elif len(combos) > 1 and (db.table("videos").select("id").eq("origem_id", video_id).limit(1).execute().data):
@@ -933,8 +1214,8 @@ def editar(video_id: str):
                 editor.progresso_trechos = lambda f: and_.fracao(0.35 * f)
                 editor.run = _ffmpeg_com_progresso(run_original, total, lambda f: and_.fracao(0.35 + 0.65 * f))
                 p = dict(plano, trechos=trechos)
-                if hl_auto and hi is not None and hi < len(ganchos):
-                    p["titulo"] = dict(plano["titulo"], texto=_sem_ponto(ganchos[hi]["texto"]), ativo=True)
+                if hl_auto and hi is not None and hi < len(heads) and heads[hi]:
+                    p["titulo"] = dict(plano["titulo"], texto=heads[hi], ativo=True)
                 # imagens do produto: as que a pessoa posicionou na Aprovação ou a sugestão pelos gatilhos falados
                 linha = v if k == 0 else {}
                 if linha.get("imagens_ajustadas") and linha.get("imagens") is not None:
