@@ -1183,7 +1183,9 @@ def editar(video_id: str):
                             or perfil_estilo.get("surpresa_no_inicio", perfil_estilo.get("uau_no_inicio")) in (True, "sempre"))
             if plano.get("momentos_surpresa") and not surpresa:
                 _status(db, video_id, surpresas=plano["momentos_surpresa"][:3])   # só sugere na Aprovação
-            n_meio = int(opcoes.get("ganchos_do_meio") or 0) if not v.get("origem_id") else 0
+            # opção "ganchos do meio": vem dentro de combinacoes.meio (tela de Hooks e CTAs) ou em opcoes.ganchos_do_meio
+            n_meio = int(opcoes.get("ganchos_do_meio") or (opcoes.get("combinacoes") or {}).get("meio") or 0) \
+                if not v.get("origem_id") else 0
             combos, ganchos, _ctas = _combinacoes(plano, frases, v.get("combinacoes") or opcoes.get("combinacoes"),
                                                   plano["duracao_original"], v.get("deteccao"), meio=min(n_meio, 6),
                                                   surpresas=plano.get("momentos_surpresa") or (),

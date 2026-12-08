@@ -11,7 +11,34 @@ import { cn } from "@/lib/utils";
 /** modo: "todas" = cada gancho com cada CTA (9 × 9 = 81); "pares" = cada um aparece pelo menos uma vez (9 × 9 = 9).
  * Sem escolha, o editor faz todas até MAX_TODAS vídeos e, acima disso, uma por gancho/CTA. */
 export type ModoCombinacoes = "todas" | "pares";
-export type Combinacoes = { automatico: boolean; hooks: Trecho[]; ctas: Trecho[]; modo?: ModoCombinacoes };
+/** meio: quantas versões a mais abrindo com trechos fortes do meio do vídeo ("ganchos do meio"); 0/ausente = desligado. */
+export type Combinacoes = { automatico: boolean; hooks: Trecho[]; ctas: Trecho[]; modo?: ModoCombinacoes; meio?: number };
+
+/** Ganchos do meio: o editor acha sozinho trechos fortes da apresentação e faz versões que abrem com cada um. */
+function GanchosDoMeio({ value, onChange }: { value: Combinacoes; onChange: (v: Combinacoes) => void }) {
+  const n = value.meio ?? 0;
+  return (
+    <div className="grid gap-2 rounded-lg border bg-card p-3">
+      <div className="flex items-start justify-between gap-4">
+        <div>
+          <p className="text-sm font-semibold">Mais versões com ganchos do meio</p>
+          <p className="mt-1 text-xs text-muted-foreground">Opcional. O editor acha sozinho os trechos fortes da apresentação (um “uau”, o preço, um benefício que surpreende) e faz versões que já abrem com cada um deles. Depois vem a apresentação inteira e a CTA. Não precisa marcar nada.</p>
+        </div>
+        <Switch checked={n > 0} onCheckedChange={(on) => onChange({ ...value, meio: on ? 3 : 0 })} />
+      </div>
+      {n > 0 && (
+        <div className="flex flex-wrap items-center gap-1.5">
+          <span className="text-xs text-muted-foreground">Até</span>
+          {[1, 2, 3, 4, 5].map((k) => (
+            <button key={k} type="button" onClick={() => onChange({ ...value, meio: k })}
+              className={cn("rounded-full border px-3 py-1 text-xs font-medium transition-colors", n === k ? "border-primary bg-primary text-primary-foreground" : "bg-card hover:bg-accent")}>{k}</button>
+          ))}
+          <span className="text-xs text-muted-foreground">{n === 1 ? "versão" : "versões"} a mais por vídeo</span>
+        </div>
+      )}
+    </div>
+  );
+}
 
 export const MAX_TODAS = 12;   // igual ao MAX_TODAS do editor (worker/modal_app.py)
 export const modoEfetivo = (h: number, c: number, modo?: ModoCombinacoes): ModoCombinacoes => modo ?? (h * c <= MAX_TODAS ? "todas" : "pares");
@@ -190,6 +217,8 @@ export function HooksCtas({ value, onChange, videoId, varios, enviando }: {
           {!lendo && <div>{botao(det ? "Ler a fala de novo" : "Ler a fala do vídeo")}</div>}
         </>
       )}
+
+      <GanchosDoMeio value={value} onChange={onChange} />
 
       {(aviso || (motivo && !lendo)) && (
         <p className="flex items-start gap-2 text-xs text-muted-foreground"><Info className="mt-0.5 size-3.5 shrink-0" /> {aviso || motivo}</p>
