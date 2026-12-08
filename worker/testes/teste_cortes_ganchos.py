@@ -107,5 +107,63 @@ fr, dur = frases([(0, "Quer dar de presente?"), (9.5, "Quer presentear o seu mar
 h, c = M._heuristica_hooks_ctas(fr, dur)
 confere(f"caso real 27/11: 3 ganchos e 2 CTAs (achou {len(h)} e {len(c)})", len(h) == 3 and len(c) == 2)
 
+# ---- relato 08/12 (Natana, relógio Saint-Germain): palavras cortadas no fim das falas
+ws = palavras([(0, "E mais uma vez a Saint-Germain acertou demais nesse relógio"), (0.35, "da Saint-Germain"),
+               (0.5, "porque o relógio da Saint-Germain é lindo e tem pulseira de aço.")])
+manter, _ = ed.limpar_tentativas(ws)
+confere("pedaço sem ponto que repete a marca NÃO é tentativa (palavras do fim ficam)", all(manter))
+ws = palavras([(0, "Ele tem pulseira de aço e o fundo é madrepérola."), (0.7, "Maravilhoso."),
+               (0.8, "E o fecho é bem firme.")])
+manter, _ = ed.limpar_tentativas(ws)
+confere("palavra que fecha a frase sozinha ('Maravilhoso.') fica", all(manter))
+r = ficou([(0, "O tecido dessa camisa é muito"), (1.2, "Repara no tecido, a camisa é leve e não amassa.")])
+confere("tentativa pendurada continua saindo", r.startswith("Repara"))
+r = ficou([(0, "Esse presente é pro seu, pro seu marido.")])
+confere("gagueira no meio da frase continua saindo ('pro seu, pro seu')", r == "Esse presente é pro seu marido.")
+r = ficou([(0, "Quer"), (1.0, "Quer presentear alguém neste Natal?")])
+confere("'Quer' solto antes do recomeço continua saindo", r == "Quer presentear alguém neste Natal?")
+
+# ---- relato 08/12: 5 ganchos achados e NENHUMA CTA (corpo e CTAs colados, pausas curtas)
+G5 = [[(0, "Quem pagou esse preço nesse relógio da Saint-Germain vai dar pulo de ódio.")],
+      [(2.0, "Eu tô com pena de quem pagou o preço cheio nesse relógio da Saint-Germain.")],
+      [(2.5, "O melhor presente que você vai poder comprar é esse relógio da Saint-Germain.")],
+      [(2.2, "Se eu gostaria de ganhar esse relógio de presente, mas é claro que sim!")],
+      [(2.4, "Não dá pra acreditar no precinho que tá saindo esse relógio da Saint-Germain.")]]
+CORPO2 = [(2.0, "E mais uma vez a Saint-Germain acertou demais nesse relógio."), (0.6, "Olha que lindo esse mostrador."),
+          (0.5, "A pulseira é de aço e não dá alergia."), (0.7, "O fundo é madrepérola e brilha muito."),
+          (0.6, "Ele é resistente à água e tem garantia."), (0.5, "Vem nessa caixinha linda, perfeito pra presente."),
+          (0.6, "Eu amei o tamanho dele no pulso."), (0.5, "Combina com tudo, do dia a dia até uma festa."),
+          (0.7, "As cores são lindas e tem várias opções."), (0.6, "E o acabamento é impecável."),
+          (0.5, "Eu uso todos os dias e não descasca nada."), (0.6, "É um relógio que parece muito mais caro.")]
+C3 = [[(0.9, "Aproveita porque agora no final do ano eles estão com o precinho diferenciado."),
+       (0.4, "Garante o seu aqui no carrinho laranja.")],
+      [(0.9, "Corre lá no carrinho laranja e garante o seu antes que acabe.")],
+      [(0.9, "Vou deixar pra você aqui no carrinho laranja com preço de final de ano.")]]
+fr, dur = frases([x for g in G5 for x in g] + CORPO2 + [x for c in C3 for x in c] + [(0.6, "Beijo!")])
+h, c = M._heuristica_hooks_ctas(fr, dur)
+confere(f"caso 08/12: 5 ganchos (achou {len(h)})", len(h) == 5)
+confere(f"caso 08/12: 3 CTAs mesmo coladas no corpo (achou {len(c)})", len(c) == 3)
+confere("caso 08/12: corpo não vira CTA", all("acabamento" not in x["texto"] for x in c))
+plano = {"trechos": [{"s": x["s"] - 0.06, "e": x["e"] + 0.12, "texto": x["texto"], "zoom": 1.0} for x in fr], "removidos": []}
+combos, _, _ = M._combinacoes(plano, fr, {"automatico": False, "hooks": h, "ctas": c}, dur)
+confere(f"caso 08/12: 5 x 3 passa de 12 -> 1 versão por gancho, todas as CTAs usadas (gerou {len(combos)})",
+        len(combos) == 5 and {ci for _, _, ci, _ in combos} == {0, 1, 2})
+uma = combos[0][3]
+confere("cada versão leva só 1 CTA no fim", sum(1 for t in uma if "carrinho laranja" in t["texto"]) == 1)
+# sobra entre ganchos (take de gancho não marcado) não entra no corpo
+plano2 = dict(plano, trechos=plano["trechos"] + [{"s": h[1]["e"] + 0.6, "e": h[1]["e"] + 1.0, "texto": "xx", "zoom": 1.0}])
+plano2["trechos"].sort(key=lambda t: t["s"])
+combos2, _, _ = M._combinacoes(plano2, fr, {"automatico": False, "hooks": h, "ctas": c}, dur)
+confere("sobra entre os ganchos não entra no corpo", all(t["texto"] != "xx" for _, _, _, tr in combos2 for t in tr[1:]))
+
+# ---- headline automática curta (não a fala inteira)
+for g in [x[0][1] for x in G5] + ["Eu tô com pena de quem pagou o preço cheio nesse Labelle da Saint -Germain, porque "
+                                  "agora ele tá com preço de final de ano aqui no carrinho laranja."]:
+    hl = M._headline_heuristica(g)
+    confere(f"headline curta: '{hl}'", 2 <= len(hl.split()) <= 8 and len(hl) <= 48 and not hl.endswith(".")
+            and "carrinho" not in hl)
+confere("headline de alerta mantém 'cuidado'", "uidado" in M._headline_heuristica("Gente, cuidado com esse sérum falso!"))
+confere("headline em pergunta mantém '?'", M._headline_heuristica("Quer presentear o seu marido?").endswith("?"))
+
 print("\n" + ("TUDO OK" if not falhas else f"{len(falhas)} FALHA(S)"))
 sys.exit(1 if falhas else 0)
