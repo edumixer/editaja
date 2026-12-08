@@ -165,5 +165,38 @@ for g in [x[0][1] for x in G5] + ["Eu tô com pena de quem pagou o preço cheio 
 confere("headline de alerta mantém 'cuidado'", "uidado" in M._headline_heuristica("Gente, cuidado com esse sérum falso!"))
 confere("headline em pergunta mantém '?'", M._headline_heuristica("Quer presentear o seu marido?").endswith("?"))
 
+# ---- ganchos do meio (pedido de 08/12): versões que abrem com um trecho forte da apresentação
+fr, dur = frases([(0, "Gente, olha o relógio que chegou aqui pra mim.")] + [
+    (1.4, "Ele veio nessa caixinha linda."), (0.6, "E a pulseira é de aço inoxidável."),
+    (0.7, "Uau, olha o brilho desse mostrador!"), (0.6, "Ele tem fundo de madrepérola."),
+    (0.8, "E o melhor, ele custa menos de cem reais."), (0.6, "Eu uso todo dia e combina com tudo."),
+    (0.7, "Parece muito mais caro do que é, sério."), (0.6, "E ainda é resistente à água."),
+    (1.5, "Garante o seu aqui no carrinho laranja.")])
+plano = {"trechos": [{"s": x["s"] - 0.06, "e": x["e"] + 0.12, "texto": x["texto"], "zoom": 1.0} for x in fr], "removidos": []}
+sem, _, _ = M._combinacoes(plano, fr, {"automatico": True}, dur)
+confere("sem a opção: continua 1 vídeo só", len(sem) == 1)
+combos, hs, cs = M._combinacoes(plano, fr, {"automatico": True}, dur, meio=3)
+meio = [h for h in hs if h.get("meio")]
+confere(f"ganchos do meio: achou {len(meio)} ({' | '.join(h['texto'] for h in meio)})", 2 <= len(meio) <= 3)
+confere("o 'uau' do meio vira gancho", any("Uau" in h["texto"] for h in meio))
+confere("preço do meio vira gancho", any("cem reais" in h["texto"] for h in meio))
+confere("CTA não vira gancho do meio", all("carrinho" not in h["texto"] for h in meio))
+confere(f"versões: original + {len(meio)} do meio (gerou {len(combos)})", len(combos) == 1 + len(meio))
+v_meio = [c for c in combos if c[0] and c[0].startswith("Gancho do meio")]
+ok = all(tr[0]["texto"] == hs[hi]["texto"] or hs[hi]["texto"].startswith(tr[0]["texto"].split()[0]) for _, hi, _, tr in v_meio)
+confere("cada versão do meio ABRE com o trecho forte", ok)
+confere("a apresentação continua inteira (trecho também fica no lugar)",
+        all(sum(1 for t in tr if "Uau" in t["texto"]) >= 1 and tr[-1]["texto"].startswith("Garante") for _, _, _, tr in v_meio))
+confere("versão do meio não leva o gancho original", all(not any(t["texto"].startswith("Gente, olha o relógio") for t in tr)
+                                                         for _, _, _, tr in v_meio))
+fr, dur = frases([x for g in G5 for x in g] + CORPO2 + [x for c in C3 for x in c])
+plano = {"trechos": [{"s": x["s"] - 0.06, "e": x["e"] + 0.12, "texto": x["texto"], "zoom": 1.0} for x in fr], "removidos": []}
+h, c = M._heuristica_hooks_ctas(fr, dur)
+combos, hs, cs = M._combinacoes(plano, fr, {"automatico": False, "hooks": h, "ctas": c}, dur, meio=2)
+meio = [x for x in hs if x.get("meio")]
+confere(f"5 ganchos + ganchos do meio: só do corpo ({len(meio)}: {' | '.join(x['texto'] for x in meio)})",
+        len(meio) >= 1 and all(x["s"] > h[-1]["e"] and x["e"] < c[0]["s"] for x in meio))
+confere("rótulos 'Gancho do meio'", any((r or "").startswith("Gancho do meio") for r, _, _, _ in combos))
+
 print("\n" + ("TUDO OK" if not falhas else f"{len(falhas)} FALHA(S)"))
 sys.exit(1 if falhas else 0)

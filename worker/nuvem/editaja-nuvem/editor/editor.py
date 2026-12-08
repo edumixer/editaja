@@ -739,7 +739,8 @@ def detectar_surpresas(video, frases, nota_min=1.5):
         t = norm(f["texto"].replace(" ", ""))
         palavras = [norm(w) for w in f["texto"].split() if norm(w)]
         nota, motivos = 0.0, []
-        expr = next((x for x in EXPRESSOES_SURPRESA if t.startswith(x) or x in t[:24]
+        # dentro do texto colado só expressões longas: "eita" casava com "aprovEITA" (relato de 08/12)
+        expr = next((x for x in EXPRESSOES_SURPRESA if t.startswith(x) or (len(x) >= 7 and x in t[:24])
                      or any(w == x for w in palavras[:4])), None)
         if expr:
             nota += 1.5; motivos.append(f"fala de espanto ({expr})")
