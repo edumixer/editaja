@@ -79,14 +79,24 @@ confere("foto apontada toca o 'gota'", '"som": "gota"' in (PACOTE / "modal_app.p
 confere("falou 'clica' -> toca o 'click'", 'snd_path("click")' in render_src and 'startswith("clic")' in render_src)
 
 # ---- vídeo de verdade (ffmpeg): capa 0.1 s, 1.1x, resolução, título com emoji
-if shutil.which("ffmpeg") and shutil.which("ffprobe"):
+def _ffmpeg_ok():
+    """ffmpeg instalado E respondendo (num PC o ffmpeg travava até no -version e o teste ficava preso)."""
+    if not (shutil.which("ffmpeg") and shutil.which("ffprobe")):
+        return False
+    try:
+        return subprocess.run(["ffmpeg", "-version"], capture_output=True, timeout=15).returncode == 0
+    except Exception:          # noqa: BLE001
+        return False
+
+
+if _ffmpeg_ok():
     pasta = tempfile.mkdtemp()
     try:
         video = os.path.join(pasta, "bruto.mp4")
         subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=1080x1920:rate=30:duration=8",
                         "-f", "lavfi", "-i", "sine=frequency=300:sample_rate=48000:duration=8",
                         "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", video],
-                       check=True)
+                       check=True, timeout=120)
         plano = {"capa": {"s": 5.0, "e": 5.1}, "velocidade": 1.1, "proteger_silabas": False, "reduzir_ruido": False,
                  "trechos": [{"s": 1.0, "e": 3.0, "texto": "a", "zoom": 1.0}, {"s": 4.0, "e": 6.0, "texto": "b", "zoom": 1.0}],
                  "titulo": {"texto": "Cuidado com o falso", "ate": 2.0, "ativo": True}, "sobreposicoes": [],
@@ -108,7 +118,7 @@ if shutil.which("ffmpeg") and shutil.which("ffprobe"):
     finally:
         shutil.rmtree(pasta, ignore_errors=True)
 else:
-    print("(sem ffmpeg nesta máquina: teste do vídeo de verdade pulado)")
+    print("(ffmpeg ausente ou sem responder nesta máquina: teste do vídeo de verdade pulado; ele roda no Modal/servidor)")
 
 print("\n" + ("TUDO OK" if not falhas else f"{len(falhas)} FALHA(S)"))
 sys.exit(1 if falhas else 0)
