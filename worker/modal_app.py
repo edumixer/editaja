@@ -719,6 +719,11 @@ def _heuristica_hooks_ctas(frases, duracao):
             parecido = len(rb & assunto) >= 2     # reabre o mesmo assunto (produto + ângulo do gancho)
             if not (parecido or (_abre(b["texto"]) and rb & assunto)):
                 break
+            if b.get("n", 1) >= 3:
+                # gancho alternativo é uma fala curta (1 ou 2 frases) e para. 3+ frases seguidas = começou o corpo
+                # (11/12: "Eu sou uma fã da Saint Germain... minha última comprinha... é esse modelo..." virava gancho
+                # só porque repetia o nome da marca)
+                break
             hooks.append(b); assunto |= rb
         hooks = _sem_retakes(hooks)[:MAX_ALTERNATIVAS]
         corpo = resto[len(hooks):] if hooks else resto
@@ -735,7 +740,7 @@ def _heuristica_hooks_ctas(frases, duracao):
     return hooks, ctas
 
 
-def _detectar_hooks_ctas(frases, duracao):
+def _detectar_bruto(frases, duracao):
     """Marca ganchos (início) e CTAs (final) usando SÓ a transcrição do vídeo. Retorna (hooks, ctas, fonte).
     Com ANTHROPIC_API_KEY o Claude lê a fala (com as pausas, que mostram onde a pessoa recomeçou); sem chave,
     heurística por pausas/assunto. Só devolve mais de 1 quando a pessoa realmente gravou alternativas."""
@@ -762,6 +767,9 @@ def _detectar_hooks_ctas(frases, duracao):
                     "explicar o produto sem recomeçar.\n"
                     "Regras: use só índices desta transcrição; não invente nada. Tentativa errada/abandonada da MESMA "
                     "ideia (errou, fez som, refez, mesmo com palavras diferentes) NÃO é alternativa: marque só a última. "
+                    "Frase que recomeça igual a outra ('Tá tão barato que...' duas vezes) é a mesma frase regravada: "
+                    "só a última. Chamada para comprar ('vou deixar no carrinho laranja', 'clica no link', 'garante o "
+                    "seu') é CTA e NUNCA gancho. Gancho e CTA terminam no fim da frase, nunca no meio. "
                     "Gancho ou CTA pode ocupar várias frases seguidas: devolva o intervalo [i_ini, i_fim]. Frase do "
                     "corpo não é gancho nem CTA. Se não houver CTA falada, lista vazia.\n"
                     "Responda só JSON: {\"hooks\": [[i_ini, i_fim], ...], \"ctas\": [[i_ini, i_fim], ...]}\n\n"
@@ -772,6 +780,12 @@ def _detectar_hooks_ctas(frases, duracao):
             faixa = lambda a, b: {"texto": " ".join(f["texto"] for f in frases[a:b + 1]), "s": frases[a]["s"], "e": frases[b]["e"]}
             hooks = [faixa(int(x[0]), int(x[1])) for x in d.get("hooks", []) if ok(x)][:MAX_ALTERNATIVAS]
             ctas = [faixa(int(x[0]), int(x[1])) for x in d.get("ctas", []) if ok(x)][:MAX_ALTERNATIVAS]
+            # chamada para comprar gravada na 2ª metade é CTA, nunca gancho (11/12: "vou deixar no carrinho laranja"
+            # foi parar no começo do vídeo)
+            viram_cta = [h for h in hooks if h["s"] > duracao * 0.5 and _RE_CTA_FORTE.search(h["texto"].lower())]
+            hooks = [h for h in hooks if h not in viram_cta]
+            ctas = sorted(ctas + [h for h in viram_cta if not any(h["s"] < c["e"] and h["e"] > c["s"] for c in ctas)],
+                          key=lambda x: x["s"])
             if hooks and not ctas:
                 # IA não marcou CTA: confere pelas pausas/palavras de chamada (CTA colada no corpo passa batido)
                 _h, ctas = _heuristica_hooks_ctas(frases, duracao)
@@ -782,6 +796,14 @@ def _detectar_hooks_ctas(frases, duracao):
             print("detecção por IA falhou:", e)
     h, c = _heuristica_hooks_ctas(frases, duracao)
     return h, c, "pausas"
+
+
+def _detectar_hooks_ctas(frases, duracao):
+    """Detecção + "fica a última tentativa" (zonas). É o que a prévia de Hooks e CTAs mostra e o que a edição usa."""
+    h, c, fonte = _detectar_bruto(frases, duracao)
+    if h or c:
+        h, c = _normalizar(frases, h, c, duracao)
+    return h, c, fonte
 
 
 def _subtrair(trechos, faixas):
@@ -862,16 +884,21 @@ def _nota_meio(texto, dur, surpresa=False):
     return nota, motivos
 
 
-def _ganchos_do_meio(frases, hooks, ctas, duracao, n=3, surpresas=(), produto="", nota_min=1.5):
+def _ganchos_do_meio(frases, hooks, ctas, duracao, n=3, surpresas=(), produto="", nota_min=1.5, ini=None, fim=None,
+                     comuns=None):
     """Até n trechos fortes do CORPO (entre o último gancho e a 1ª CTA) para abrir versões alternativas.
     Cada candidato = 1 a 3 frases seguidas (2 a 9 s). IA (se houver chave) escolhe; senão, nota por palavras fortes
     (espanto, preço, benefício, curiosidade), reação de surpresa achada pelo áudio, e penalidade para começo
     "e/então/porque", CTA e final pendurado. Nada inventado: só fala real, com os tempos dela."""
     if n <= 0 or not frases:
         return []
-    ini = max([h["e"] for h in hooks if not h.get("meio")] or [frases[0]["e"]]) + 0.3
-    fim = min([c["s"] for c in ctas] or [duracao]) - 0.3
-    corpo = [f for f in frases if f["s"] >= ini and f["e"] <= fim]
+    # só do CORPO: depois da zona de ganchos e antes da zona de CTAs (tentativa de gancho/CTA não vira gancho do meio)
+    fins = [h["e"] for h in hooks if not h.get("meio")] + ([ini] if ini else [])
+    ini = (max(fins) if fins else frases[0]["e"]) + 0.3
+    fim = min([c["s"] for c in ctas] + [fim if fim is not None else duracao]) - 0.3
+    comuns = _radicais_comuns(frases) if comuns is None else comuns
+    corpo = [f for f in frases if f["s"] >= ini and f["e"] <= fim
+             and not any(_mesma_ideia(f["texto"], h["texto"], comuns) for h in hooks + ctas if not h.get("meio"))]
     if len(corpo) < 3:
         return []
     cands = []
@@ -899,11 +926,15 @@ def _ganchos_do_meio(frases, hooks, ctas, duracao, n=3, surpresas=(), produto=""
         for c in sorted(cands, key=lambda c: (-c["nota"], c["e"] - c["s"])):
             if c["nota"] < nota_min:
                 break
+            if _RE_CTA_FORTE.search(c["texto"].lower()):
+                continue                 # chamada para comprar nunca abre o vídeo
             if any(c["s"] < x["e"] + 0.3 and c["e"] > x["s"] - 0.3 for x in escolhidos):
                 continue                 # longe dos já escolhidos (aberturas diferentes)
             escolhidos.append(c)
             if len(escolhidos) >= n:
                 break
+    # chamada para comprar nunca abre o vídeo, venha da IA ou da nota (relato 11/12)
+    escolhidos = [c for c in escolhidos if not _RE_CTA_FORTE.search(c["texto"].lower())]
     return [{"texto": c["texto"], "s": c["s"], "e": c["e"], "meio": True, "motivos": c.get("motivos", [])}
             for c in sorted(escolhidos, key=lambda c: c["s"])]
 
@@ -951,6 +982,165 @@ def _so_o_corpo(corpo, hooks, ctas, duracao):
     return corpo
 
 
+# ---------------------------------------------------------------- ZONAS DA GRAVAÇÃO (relato de 11/12, vídeo IMG 0008)
+# A gravação é sempre [zona de GANCHOS][CORPO][zona de CTAs]. Tudo o que foi gravado na zona de ganchos e não virou
+# gancho (tentativa refeita, abertura repetida, pedaço solto) NUNCA entra no corpo; o mesmo vale para a zona de CTAs.
+# Antes o corpo era "tudo menos os ganchos/CTAs marcados": a 3ª tentativa do gancho ("Tá tão barato que tem gente
+# duvidando...") e a 1ª tentativa da CTA ("Então eu vou tentar deixar no carrinho laranja...") ficavam no meio de
+# TODAS as versões (dois inícios de frase iguais e "carrinho laranja" logo depois do gancho).
+# Regra de tentativas: quando a mesma ideia foi gravada mais de uma vez, fica a ÚLTIMA.
+_RE_CTA_FORTE = re.compile(
+    r"\b(carrinho|link|clica|clique|clicar|garante|garanta|garantir|aproveita|aproveite|aproveitar|corre lá|corre la|"
+    r"vou deixar|vou tentar deixar|deixei|toca aqui|toque aqui|lá embaixo|la embaixo|aqui embaixo|bio)\b")
+
+
+def _toks(texto):
+    import unicodedata
+    t = unicodedata.normalize("NFD", texto.lower())
+    t = "".join(c for c in t if unicodedata.category(c) != "Mn")
+    return re.findall(r"[a-z0-9]+", t)
+
+
+def _radicais_comuns(frases):
+    """Palavras que aparecem em quase todo o vídeo (nome do produto/marca: "Saint Germain", "óculos"): não servem para
+    dizer que duas falas são a mesma ideia."""
+    bl = _blocos(frases)
+    if len(bl) < 5:
+        return set()
+    cont = {}
+    for b in bl:
+        for r in _rad(b["texto"]):
+            cont[r] = cont.get(r, 0) + 1
+    return {r for r, n in cont.items() if n >= 0.4 * len(bl)}
+
+
+def _mesma_ideia(a, b, comuns=frozenset()):
+    """a e b são a MESMA fala gravada de novo (tentativa refeita, mesmo reformulada)?
+    - começam com as mesmas 3 palavras ("Tá tão barato que realmente..." / "Tá tão barato que tem gente..."); ou
+    - quase todas as palavras com sentido da menor aparecem na maior (>= 3 em comum e >= 60%), sem contar o nome
+      do produto, que aparece em tudo."""
+    ta, tb = _toks(a), _toks(b)
+    if len(ta) >= 4 and len(tb) >= 4 and ta[:3] == tb[:3]:
+        return True
+    ra, rb = _rad(a) - comuns, _rad(b) - comuns
+    if not ra or not rb:
+        return False
+    c = len(ra & rb)
+    return c >= 3 and c / min(len(ra), len(rb)) >= 0.6
+
+
+def _pedaco_solto(texto):
+    """Pedaço que não fica de pé sozinho ("Que você olhar aqui no carrinho laranja."): curto e começando no meio."""
+    t = texto.strip().lower()
+    return len(t.split()) <= 8 and (t.startswith(CONECTIVOS_INICIO) or t.split()[0] in ("que", "de", "do", "da", "no",
+                                                                                        "na", "pra", "para", "com"))
+
+
+def _zonas(frases, hooks, ctas, duracao, comuns=None):
+    """Devolve (fim_ganchos, ini_ctas, extras_ganchos, extras_ctas).
+    fim_ganchos: até onde vai a zona de ganchos (0 = não há). Ela se estende por cima de falas, logo depois dos
+      ganchos, que REPETEM a ideia de um gancho (tentativa refeita) ou são pedaço solto.
+    ini_ctas: onde começa a zona de CTAs (= duracao se não há). Ela se estende para trás por cima de falas com chamada
+      forte (carrinho, link, garante...) ou que repetem uma CTA, e das falas curtas entre elas.
+    extras_*: as falas dessas extensões (para o "fica a última tentativa")."""
+    comuns = _radicais_comuns(frases) if comuns is None else comuns
+    bl = _blocos(frases)
+    hs = [h for h in hooks if not h.get("meio")]
+    fim_g, extras_g = 0.0, []
+    if hs and min(h["s"] for h in hs) < duracao * 0.35:
+        fim_g = max(h["e"] for h in hs)
+        ref = [h["texto"] for h in hs]
+        while True:
+            depois = [b for b in bl if b["s"] >= fim_g - 0.05]
+            achou = None
+            for k, b in enumerate(depois[:3]):          # olha até 3 falas adiante (outra abertura no meio)
+                if b["s"] > duracao * 0.6 or b["e"] - b["s"] > MAX_GANCHO_S:
+                    break
+                if any(_mesma_ideia(b["texto"], r, comuns) for r in ref) or (k == 0 and _pedaco_solto(b["texto"])):
+                    achou = depois[:k + 1]
+                    break
+            if not achou:
+                break
+            for b in achou:
+                extras_g.append(b); ref.append(b["texto"])
+            fim_g = achou[-1]["e"]
+    ini_c, extras_c = duracao, []
+    if ctas and min(c["s"] for c in ctas) > duracao * 0.5:
+        ini_c = min(c["s"] for c in ctas)
+        ref = [c["texto"] for c in ctas]
+        antes = [b for b in bl if b["e"] <= ini_c + 0.05 and b["s"] >= fim_g - 0.05]
+        pend, pendentes = 0.0, []
+        for b in reversed(antes):
+            if b["s"] < duracao * 0.5:
+                break
+            if _RE_CTA_FORTE.search(b["texto"].lower()) or any(_mesma_ideia(b["texto"], r, comuns) for r in ref):
+                extras_c[:0] = [b] + pendentes
+                ini_c, pend, pendentes = b["s"], 0.0, []
+                continue
+            pend += b["e"] - b["s"]; pendentes.insert(0, b)
+            if pend > 8.0:
+                break
+    return fim_g, ini_c, extras_g, extras_c
+
+
+def _ultima_tentativa(lista, extras, comuns):
+    """Cada gancho/CTA escolhido que foi regravado DEPOIS (fala extra da mesma zona com a mesma ideia) é trocado pela
+    última gravação. Extras que não repetem nenhum escolhido não viram alternativa nova (ficam fora do vídeo)."""
+    out = []
+    for x in lista:
+        y = dict(x)
+        for b in extras:
+            if b["s"] > y["s"] and _mesma_ideia(b["texto"], y["texto"], comuns) and b["e"] - b["s"] <= MAX_GANCHO_S:
+                y.update(s=b["s"], e=b["e"], texto=b["texto"])
+        out.append(y)
+    # duas escolhas que viraram a mesma gravação: fica uma
+    vistos, final = set(), []
+    for y in sorted(out, key=lambda z: z["s"]):
+        if (round(y["s"], 2), round(y["e"], 2)) not in vistos:
+            vistos.add((round(y["s"], 2), round(y["e"], 2))); final.append(y)
+    return final
+
+
+def _recomecos(lista):
+    """Duas escolhas que COMEÇAM com as mesmas 3 palavras são a mesma frase gravada de novo ("Tá tão barato que
+    realmente..." / "Tá tão barato que tem gente..."): fica a última. Alternativas de verdade começam diferente."""
+    out = []
+    for i, x in enumerate(lista):
+        tx = _toks(x["texto"])
+        depois = [y for y in lista[i + 1:] if y["s"] > x["s"]]
+        if len(tx) >= 4 and any(len(_toks(y["texto"])) >= 4 and _toks(y["texto"])[:3] == tx[:3] for y in depois):
+            continue
+        out.append(x)
+    return out
+
+
+def _normalizar(frases, hooks, ctas, duracao):
+    """Ganchos/CTAs achados sozinhos (IA ou pausas): aplica "fica a última tentativa" com as zonas."""
+    comuns = _radicais_comuns(frases)
+    _fg, _ic, eg, ec = _zonas(frases, hooks, ctas, duracao, comuns)
+    meio = [h for h in hooks if h.get("meio")]
+    hs = [h for h in hooks if not h.get("meio")]
+    hs = _recomecos(sorted(_ultima_tentativa(hs, eg, comuns) if eg else hs, key=lambda x: x["s"]))
+    cs = _recomecos(sorted(_ultima_tentativa(ctas, ec, comuns) if ec else ctas, key=lambda x: x["s"]))
+    return hs + meio, cs
+
+
+def _conferir_versao(tr, h, c, comuns):
+    """Última barreira de cada versão: o corpo não pode repetir a ideia do gancho (gancho normal) nem da CTA dela
+    ("dois inícios de frase iguais"). Gancho do MEIO repete de propósito: ele abre e volta no lugar dele."""
+    if not tr:
+        return tr
+    out = []
+    for t in tr:
+        txt = t.get("texto") or ""
+        parecida = lambda ref: (len(_rad(txt) - comuns) <= 1.5 * max(1, len(_rad(ref) - comuns))
+                                and _mesma_ideia(txt, ref, comuns))   # trecho longo do corpo não é "repetição"
+        if t.get("_parte") == "corpo" and len(txt.split()) >= 4 and (
+                (h and not h.get("meio") and parecida(h["texto"])) or (c and parecida(c["texto"]))):
+            continue
+        out.append(t)
+    return out
+
 def _resolver(frases, lista):
     out = []
     for t in lista or []:
@@ -958,32 +1148,60 @@ def _resolver(frases, lista):
             continue
         faixa = (t["s"], t["e"]) if t.get("s") is not None and t.get("e") is not None else _casar_texto(frases, t["texto"])
         if faixa:
-            out.append({"texto": t["texto"].strip(), "s": float(faixa[0]), "e": float(faixa[1]),
-                        **({"meio": True} if t.get("meio") else {})})
+            s, e = float(faixa[0]), float(faixa[1])
+            # gancho/CTA que termina (ou começa) no MEIO de uma frase da fala é estendido até a frase inteira: nunca
+            # deixar "...acabou de entrar num preço" cortado e o resto da frase solto no corpo (relato 11/12)
+            for f in frases:
+                if f["s"] + 0.2 < e < f["e"] - 0.2 and f["e"] - s <= MAX_GANCHO_S + 5:
+                    e = f["e"]
+                if f["s"] + 0.2 < s < f["e"] - 0.2 and e - f["s"] <= MAX_GANCHO_S + 5:
+                    s = f["s"]
+            out.append({"texto": t["texto"].strip(), "s": s, "e": e, **({"meio": True} if t.get("meio") else {})})
     return out
 
 
 def _combinacoes(plano, frases, comb, duracao, deteccao=None, meio=0, surpresas=(), produto=""):
     """Devolve ([(rotulo, hook_idx, cta_idx, trechos)], hooks, ctas). Sem ganchos/CTAs múltiplos, só o vídeo normal.
-    meio = quantas versões a mais abrindo com trechos fortes do meio (ganchos do meio); 0 = desligado."""
+    meio = quantas versões a mais abrindo com trechos fortes do meio (ganchos do meio); 0 = desligado.
+    Ordem de cada versão: GANCHO (abre) + CORPO + CTA (fecha). O corpo é só o que está entre a zona de ganchos e a
+    zona de CTAs (_zonas): tentativa de gancho/CTA nunca fica no meio do vídeo."""
     comb = comb or {}
     if comb.get("automatico", True):
         if (deteccao or {}).get("status") == "pronta":
             hooks, ctas = _resolver(frases, deteccao.get("hooks")), _resolver(frases, deteccao.get("ctas"))
         else:
             hooks, ctas, _ = _detectar_hooks_ctas(frases, duracao)
+        hooks, ctas = _normalizar(frases, hooks, ctas, duracao)
     else:
         hooks, ctas = _resolver(frases, comb.get("hooks")), _resolver(frases, comb.get("ctas"))
+    comuns = _radicais_comuns(frases)
+    fim_g, ini_c, _eg, _ec = _zonas(frases, hooks, ctas, duracao, comuns)
     if meio and not any(h.get("meio") for h in hooks):
         if not hooks:            # nenhum gancho marcado: o começo do vídeo é o gancho original
             hooks = [dict(x) for x in _detectar_hooks_ctas(frases, duracao)[0][:1]]
-        hooks = hooks + _ganchos_do_meio(frases, hooks, ctas, duracao, meio, surpresas, produto)
-    if len(hooks) <= 1 and len(ctas) <= 1:
-        return [(None, None, None, plano["trechos"])], hooks, ctas
+            fim_g, ini_c, _eg, _ec = _zonas(frases, hooks, ctas, duracao, comuns)
+        hooks = hooks + _ganchos_do_meio(frases, hooks, ctas, duracao, meio, surpresas, produto,
+                                         ini=fim_g or None, fim=ini_c if ctas else None, comuns=comuns)
     # gancho do meio NÃO sai do corpo: ele abre o vídeo e aparece de novo no lugar dele na apresentação
     faixas = [(x["s"] - FOLGA_INI, x["e"] + FOLGA_FIM) for x in hooks + ctas if not x.get("meio")]
+    if fim_g:
+        faixas.append((0.0, fim_g + FOLGA_FIM))
+    if ctas and ini_c < duracao:
+        faixas.append((ini_c - FOLGA_INI, duracao + 1))
     corpo = _subtrair(plano["trechos"], faixas)
     corpo = _so_o_corpo(corpo, hooks, ctas, duracao)
+    for t in corpo:
+        t["_parte"] = "corpo"
+    if len(hooks) <= 1 and len(ctas) <= 1:
+        # um gancho e uma CTA: o vídeo normal. Só remonta se as zonas tiraram alguma tentativa do meio.
+        h, c = (hooks[0] if hooks else None), (ctas[0] if ctas else None)
+        rem = plano.get("removidos") or []
+        tr = (_faixa(plano["trechos"], h, duracao, rem) if h else []) + corpo + (_faixa(plano["trechos"], c, duracao, rem) if c else [])
+        tr = _conferir_versao(tr, h, c, comuns)
+        dur = lambda xs: sum(t["e"] - t["s"] for t in xs)
+        if not hooks and not ctas or dur(tr) >= dur(plano["trechos"]) - 0.3 or dur(tr) < 0.5 * dur(plano["trechos"]):
+            return [(None, None, None, plano["trechos"])], hooks, ctas
+        return [(None, None, None, _limpos(tr))], hooks, ctas
     hs, cs = list(enumerate(hooks)) or [(None, None)], list(enumerate(ctas)) or [(None, None)]
     if _modo_combinacoes(comb, len(hs), len(cs)) == "pares":
         # cada gancho e cada CTA aparecem pelo menos uma vez: 9 ganchos x 9 CTAs = 9 vídeos (G1+C1, G2+C2...)
@@ -995,6 +1213,7 @@ def _combinacoes(plano, frases, comb, duracao, deteccao=None, meio=0, surpresas=
     for (i, h), (j, c) in pares:
         rem = plano.get("removidos") or []
         tr = (_faixa(plano["trechos"], h, duracao, rem) if h else []) + corpo + (_faixa(plano["trechos"], c, duracao, rem) if c else [])
+        tr = _limpos(_conferir_versao(tr, h, c, comuns))
         nome_h = ""
         if h and h.get("meio"):
             nome_h = f"Gancho do meio {sum(1 for x in hooks[:i + 1] if x.get('meio'))}"
@@ -1003,6 +1222,10 @@ def _combinacoes(plano, frases, comb, duracao, deteccao=None, meio=0, surpresas=
         rot = " + ".join(x for x in (nome_h, f"CTA {j + 1}" if c and len(ctas) > 1 else "") if x)
         saida.append((rot, i, j, tr))
     return saida, hooks, ctas
+
+
+def _limpos(tr):
+    return [{k: v for k, v in t.items() if k != "_parte"} for t in tr]
 
 
 MAX_TODAS = int(os.environ.get("MAX_TODAS", "12"))   # até aqui, "automático" gera todas as combinações; acima, uma por gancho/CTA
