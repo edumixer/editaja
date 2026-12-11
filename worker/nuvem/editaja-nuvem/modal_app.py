@@ -217,6 +217,13 @@ LARGURA = {"print": 0.76, "detalhe": 0.40}
 DURACAO_IMAGEM = 2.0
 
 
+def _texto_ia(msg):
+    """Texto da resposta da IA. O modelo pode devolver primeiro um bloco de RACIOCÍNIO (thinking) e só depois o texto;
+    ler só o primeiro bloco quebrava TODAS as chamadas ("'ThinkingBlock' object has no attribute 'text'", achado em
+    11/12) e o editor caía sempre na heurística, sem a IA marcar ganchos/CTAs nem ganchos do meio."""
+    return "".join(getattr(b, "text", "") for b in (msg.content or []) if getattr(b, "type", "") == "text")
+
+
 def _sem_acento(t):
     import unicodedata
     t = unicodedata.normalize("NFD", (t or "").lower())
@@ -324,7 +331,7 @@ def _headlines_ia(ganchos, produto, fala):
                 "ou fato que não está na fala. Não termine com ponto final. Sem emoji e sem hashtag. Se o gancho "
                 "falar de cuidado/alerta, mantenha a palavra 'cuidado'. Português do Brasil.\n"
                 "Responda só JSON: {\"headlines\": [\"...\", ...]} na mesma ordem dos ganchos."}])
-        txt = msg.content[0].text
+        txt = _texto_ia(msg)
         hs = json.loads(txt[txt.index("{"): txt.rindex("}") + 1]).get("headlines") or []
         hs = [_limpar_hl(h)[:HEADLINE_MAX_CHARS + 12] for h in hs]
         if len(hs) == len(ganchos) and all(hs):
@@ -774,7 +781,7 @@ def _detectar_bruto(frases, duracao):
                     "corpo não é gancho nem CTA. Se não houver CTA falada, lista vazia.\n"
                     "Responda só JSON: {\"hooks\": [[i_ini, i_fim], ...], \"ctas\": [[i_ini, i_fim], ...]}\n\n"
                     + "\n".join(linhas)}])
-            txt = msg.content[0].text
+            txt = _texto_ia(msg)
             d = json.loads(txt[txt.index("{"): txt.rindex("}") + 1])
             ok = lambda x: isinstance(x, list) and len(x) == 2 and 0 <= int(x[0]) <= int(x[1]) < len(frases)
             faixa = lambda a, b: {"texto": " ".join(f["texto"] for f in frases[a:b + 1]), "s": frases[a]["s"], "e": frases[b]["e"]}
@@ -954,7 +961,7 @@ def _ganchos_do_meio_ia(corpo, n, produto=""):
                 "sentido sozinhas (não começar com 'e/então/porque', não terminar no meio da ideia). Trechos "
                 "diferentes entre si. Não escolha chamada para comprar (CTA). Se nada servir, lista vazia.\n"
                 "Responda só JSON: {\"trechos\": [[i_ini, i_fim], ...]}"}])
-        txt = msg.content[0].text
+        txt = _texto_ia(msg)
         d = json.loads(txt[txt.index("{"): txt.rindex("}") + 1])
         out = []
         for a, b in d.get("trechos", [])[:n]:
@@ -1518,7 +1525,7 @@ def _escrever_textos(db, v, produto, fala):
                 "Exemplos reais do criador (copie o JEITO: tamanho, emojis, caixa alta, perguntas, abertura, quantidade e tipo de hashtags; "
                 "não copie as frases):\n" + exemplos + "\n\nNada genérico: cite detalhes reais que aparecem na fala. "
                 "Responda só JSON: {\"legenda\": \"...\", \"descricao\": \"...\", \"hashtags\": [\"#...\"]}"}])
-            txt = msg.content[0].text
+            txt = _texto_ia(msg)
             d = json.loads(txt[txt.index("{"): txt.rindex("}") + 1])
             return {"legenda": d["legenda"], "descricao": d["descricao"], "hashtags": d["hashtags"][:10]}
         except Exception as e:
@@ -1546,7 +1553,7 @@ def escrever_roteiro(roteiro_id: str):
             f"Palavras do produto: {', '.join(produto.get('palavras') or [])}. Imagens disponíveis: {', '.join(sorted(set(rotulos))) or 'nenhuma'}. "
             "Se houver imagens 'falso', inclua o momento de apontar para os lados dizendo 'falso'. 4 passos curtos numerados, em português, "
             "do jeito que se fala. Ganchos que serão usados: " + " | ".join(r["ganchos"]) + ". CTAs: " + " | ".join(r["ctas"])}])
-        corpo = msg.content[0].text.strip()
+        corpo = _texto_ia(msg).strip()
     db.table("roteiros").update({"corpo": corpo}).eq("id", roteiro_id).execute()
     return corpo
 
@@ -1613,7 +1620,7 @@ def analisar_referencia(referencia_id: str):
                 "sons[{t,som,gatilho}], camera, regras[] (regras curtas em português que um editor deve seguir para imitar este estilo)."})
             msg = anthropic.Anthropic().messages.create(model="claude-sonnet-5-5", max_tokens=3000,
                                                         messages=[{"role": "user", "content": conteudo}])
-            txt = msg.content[0].text
+            txt = _texto_ia(msg)
             try:
                 analise.update(json.loads(txt[txt.index("{"): txt.rindex("}") + 1]))
             except ValueError:

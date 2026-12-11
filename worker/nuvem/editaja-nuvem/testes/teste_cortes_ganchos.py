@@ -1,6 +1,11 @@
 """Testes rápidos (sem Modal, sem vídeo) das regras de corte e de ganchos/CTAs.
 Rodar:  python testes/rodar_todos.py   (na pasta editaja-nuvem; roda todos os testes)
 Casos tirados dos relatos reais (amiga do Eduardo, 27/11 e 30/11)."""
+import os as _os, sys as _sys
+if not _sys.flags.utf8_mode:          # Windows: força UTF-8 (acentos da transcrição e do plano)
+    import subprocess as _sp
+    raise SystemExit(_sp.call([_sys.executable, "-X", "utf8"] + _sys.argv))
+
 import pathlib, sys
 from unittest import mock
 

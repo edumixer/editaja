@@ -6,6 +6,11 @@ Caso real de 11/12 (vídeo IMG 0008, óculos Saint Germain, 179 s, gravado com 3
   laranja" solto logo depois do gancho;
 - a 1ª tentativa da CTA ("Então eu vou tentar deixar no carrinho laranja...") ficava no meio do vídeo.
 Roda sem Modal e sem vídeo: python testes/rodar_todos.py"""
+import os as _os, sys as _sys
+if not _sys.flags.utf8_mode:          # Windows: força UTF-8 (acentos da transcrição e do plano)
+    import subprocess as _sp
+    raise SystemExit(_sp.call([_sys.executable, "-X", "utf8"] + _sys.argv))
+
 import json, pathlib, sys
 from unittest import mock
 
@@ -47,7 +52,7 @@ def conta(tr, trecho):
 
 
 # ================================================================= caso real IMG 0008 (11/12)
-TR = json.load(open(AQUI / "casos" / "img0008_transcricao.json"))
+TR = json.load(open(AQUI / "casos" / "img0008_transcricao.json", encoding="utf-8"))
 DUR = 179.375
 manter, removidos = ed.limpar_tentativas(TR["palavras"], voz=TR.get("trechos_voz"))
 fica = " ".join(w["w"] for w, m in zip(TR["palavras"], manter) if m)
@@ -90,6 +95,8 @@ def confere_versoes(nome, combos, hooks, ctas):
         confere(f"{nome} [{rot}]: a apresentação inteira está lá",
                 all(conta(tr, x) == 1 for x in ("case de couro", "proteção contra raios", "modelo coringa",
                                                 "ainda assim ficou perfeito")))
+        confere(f"{nome} [{rot}]: sem 'então...' solto emendando na CTA", "look, então" not in texto(tr)
+                and not any(t["texto"].rstrip().lower().endswith(("então...", "então…")) for t in tr))
         tempos = [t["s"] for t in tr[1:-2]]
         confere(f"{nome} [{rot}]: corpo em ordem", tempos == sorted(tempos))
 
@@ -139,6 +146,14 @@ for rot, hi, ci, tr in combos:
             and (not hooks[hi]["texto"].startswith("Me desculpa") or "carrinho laranja" in texto(tr[:2])))
     if not hooks[hi].get("meio"):
         confere(f"versões antigas [{rot}]: nenhum outro 'Tá tão barato' no corpo", conta(tr, "tá tão barato") <= 1)
+
+# ================================================================= resposta da IA com bloco de raciocínio (11/12)
+class _B:
+    def __init__(self, tipo, **kw):
+        self.type = tipo; self.__dict__.update(kw)
+resp = mock.Mock(content=[_B("thinking", thinking="..."), _B("text", text='{"hooks": [[0, 0]], "ctas": []}')])
+confere("lê o texto da IA mesmo quando vem um bloco de raciocínio antes", M._texto_ia(resp) == '{"hooks": [[0, 0]], "ctas": []}')
+confere("nenhuma chamada da IA lê content[0].text", "content[0].text" not in (PACOTE / "modal_app.py").read_text(encoding="utf-8"))
 
 # ================================================================= casos genéricos (o mesmo erro em outro vídeo)
 def palavras(falas):

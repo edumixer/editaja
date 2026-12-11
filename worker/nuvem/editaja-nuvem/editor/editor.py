@@ -697,8 +697,21 @@ def limpar_tentativas(words, janela=25.0, voz=None):
                 if achou:
                     break
         i = i + 1
+    # 1f) conectivo solto no FIM de uma fala, antes de uma parada longa ("...com qualquer look, então..." [9 s]):
+    #     a pessoa ia continuar e parou. Sozinho ele emendava na parte seguinte do vídeo ("então a Saint Germain não
+    #     trabalha...", achado em 11/12 no vídeo exportado). Sai só a palavra; o resto da fala fica.
+    for i in range(1, n):
+        if not manter[i] or not manter[i - 1] or toks[i] not in SOLTO_FIM:
+            continue
+        depois = words[i + 1]["s"] - words[i]["e"] if i + 1 < n else 99
+        antes = words[i]["s"] - words[i - 1]["e"]
+        reticencias = words[i]["w"].rstrip().endswith(("...", "…"))
+        if depois >= 1.5 and (reticencias or re.search(r"[,;]$", words[i - 1]["w"])) and antes < 1.0:
+            tirar(i, i + 1, "conectivo solto no fim da fala")
     removidos.sort(key=lambda r: r["s"])
     return manter, removidos
+
+SOLTO_FIM = {"entao", "e", "ai", "mas", "tipo", "porque", "que"}
 
 def limpar(tr):
     """Transcrição -> (palavras mantidas, removidos, frases limpas). Usado no plano E na prévia de ganchos/CTAs,

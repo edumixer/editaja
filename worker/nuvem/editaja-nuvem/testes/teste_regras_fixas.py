@@ -4,6 +4,11 @@
 - headline curta, sem ponto final, com emoji de perigo quando tem "cuidado";
 - sons fixos: "gota" (Bubble pop) em cada foto e "click" (mouse-click) quando falam "clica".
 A última parte gera um vídeo de teste com o ffmpeg e confere o vídeo exportado de verdade (pula se não houver ffmpeg)."""
+import os as _os, sys as _sys
+if not _sys.flags.utf8_mode:          # Windows: força UTF-8 (acentos da transcrição e do plano)
+    import subprocess as _sp
+    raise SystemExit(_sp.call([_sys.executable, "-X", "utf8"] + _sys.argv))
+
 import json, os, pathlib, re, shutil, subprocess, sys, tempfile
 from unittest import mock
 
@@ -23,7 +28,7 @@ def confere(nome, ok):
 
 # ---- velocidade, capa, clean
 confere("velocidade padrão 1.1x", ed.VELOCIDADE == 1.1)
-TR = json.load(open(AQUI / "casos" / "img0008_transcricao.json"))
+TR = json.load(open(AQUI / "casos" / "img0008_transcricao.json", encoding="utf-8"))
 pasta = tempfile.mkdtemp()
 try:
     video = os.path.join(pasta, "bruto.mov")
