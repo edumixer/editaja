@@ -680,14 +680,38 @@ def limpar_tentativas(words, janela=25.0, voz=None):
                     # PORQUE o relógio da Saint-Germain é lindo") = repetição proposital, não recomeço (relato 08/12)
                     if set(toks[i + L:j]) & NOVA_ORACAO:
                         continue
+                    # repetição de 2 palavras só é gagueira se for COLADA ("pro seu, pro seu marido") ou se o que
+                    # ficou no meio for 1 palavra insegura/cortada. Relato de 11/12: "que você vai cair para trás na
+                    # hora QUE VOCÊ olhar" e "com qualquer personalidade, COM QUALQUER look" são frases normais; a
+                    # regra apagava o meio e deixava "que você olhar aqui no carrinho laranja" solto no vídeo.
+                    if L == 2 and d > L:
+                        meio_ws = words[i + L:j]
+                        if len(meio_ws) > 1 or all(w.get("p", 1.0) >= 0.5 and not w["w"].endswith(("-", "…", "..."))
+                                                   for w in meio_ws):
+                            continue
+                    if L >= 3 and d - L > 3:
+                        continue   # muita fala entre as duas vezes: é frase nova que repete o começo, não gagueira
                     if toks[i:i + L] == toks[j:j + L] and not (set(toks[i:i + L]) <= PALAVRAS_PROTEGIDAS) \
                             and not _contraste(toks[i:j], toks[j:j + (j - i) + 2]):
                         tirar(i, j, "recomeço no meio da frase"); achou = True; break
                 if achou:
                     break
         i = i + 1
+    # 1f) conectivo solto no FIM de uma fala, antes de uma parada longa ("...com qualquer look, então..." [9 s]):
+    #     a pessoa ia continuar e parou. Sozinho ele emendava na parte seguinte do vídeo ("então a Saint Germain não
+    #     trabalha...", achado em 11/12 no vídeo exportado). Sai só a palavra; o resto da fala fica.
+    for i in range(1, n):
+        if not manter[i] or not manter[i - 1] or toks[i] not in SOLTO_FIM:
+            continue
+        depois = words[i + 1]["s"] - words[i]["e"] if i + 1 < n else 99
+        antes = words[i]["s"] - words[i - 1]["e"]
+        reticencias = words[i]["w"].rstrip().endswith(("...", "…"))
+        if depois >= 1.5 and (reticencias or re.search(r"[,;]$", words[i - 1]["w"])) and antes < 1.0:
+            tirar(i, i + 1, "conectivo solto no fim da fala")
     removidos.sort(key=lambda r: r["s"])
     return manter, removidos
+
+SOLTO_FIM = {"entao", "e", "ai", "mas", "tipo", "porque", "que"}
 
 def limpar(tr):
     """Transcrição -> (palavras mantidas, removidos, frases limpas). Usado no plano E na prévia de ganchos/CTAs,
