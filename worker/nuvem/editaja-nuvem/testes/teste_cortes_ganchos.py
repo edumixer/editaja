@@ -190,8 +190,12 @@ confere(f"versões: original + {len(meio)} do meio (gerou {len(combos)})", len(c
 v_meio = [c for c in combos if c[0] and c[0].startswith("Gancho do meio")]
 ok = all(tr[0]["texto"] == hs[hi]["texto"] or hs[hi]["texto"].startswith(tr[0]["texto"].split()[0]) for _, hi, _, tr in v_meio)
 confere("cada versão do meio ABRE com o trecho forte", ok)
-confere("a apresentação continua inteira (trecho também fica no lugar)",
-        all(sum(1 for t in tr if "Uau" in t["texto"]) >= 1 and tr[-1]["texto"].startswith("Garante") for _, _, _, tr in v_meio))
+# (mudou em 11/12: antes o trecho também ficava no lugar dele e a mesma frase era falada 2x no vídeo)
+uau = [tr for _, hi, _, tr in v_meio if "Uau" in hs[hi]["texto"]]
+confere("o trecho do meio abre o vídeo e NÃO se repete depois",
+        uau and all(sum(t["texto"].count("Uau") for t in tr) == 1 and tr[-1]["texto"].startswith("Garante") for tr in uau))
+confere("o resto da apresentação continua inteiro",
+        all(sum(1 for t in tr if "madrepérola" in t["texto"] or "resistente" in t["texto"]) >= 1 for _, _, _, tr in v_meio))
 confere("versão do meio não leva o gancho original", all(not any(t["texto"].startswith("Gente, olha o relógio") for t in tr)
                                                          for _, _, _, tr in v_meio))
 fr, dur = frases([x for g in G5 for x in g] + CORPO2 + [x for c in C3 for x in c])

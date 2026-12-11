@@ -84,9 +84,12 @@ def confere_versoes(nome, combos, hooks, ctas):
         confere(f"{nome} [{rot}]: nunca abre com chamada de compra",
                 not M._RE_CTA_FORTE.search(ini.split(".")[0]) or ini.startswith("me desculpa"))
         confere(f"{nome} [{rot}]: termina com a CTA dela", ct["texto"].lower()[:25] in texto(tr[-2:]).lower())
+        sobre = lambda t, x: min(t["e"], x["e"]) - max(t["s"], x["s"]) > 0.5
+        confere(f"{nome} [{rot}]: o gancho é falado 1 vez só (pelo tempo: nenhum outro pedaço repete a fala dele)",
+                not any(sobre(t, hk) for t in tr[len([1 for t in tr[:3] if sobre(t, hk)]):]))
         n_barato = conta(tr, "tá tão barato")
         confere(f"{nome} [{rot}]: 'Tá tão barato...' no máximo 1x fora do gancho do meio ({n_barato})",
-                n_barato <= (2 if hk.get("meio") and "barato" in hk["texto"].lower() else 1))
+                n_barato <= 1)
         confere(f"{nome} [{rot}]: só 1 CTA ('não trabalha com muito estoque' = {conta(tr, 'não trabalha com muito estoque')})",
                 conta(tr, "não trabalha com muito estoque") == 1)
         confere(f"{nome} [{rot}]: sem pedaço solto 'que você olhar' depois do gancho",
@@ -97,7 +100,7 @@ def confere_versoes(nome, combos, hooks, ctas):
                                                 "ainda assim ficou perfeito")))
         confere(f"{nome} [{rot}]: sem 'então...' solto emendando na CTA", "look, então" not in texto(tr)
                 and not any(t["texto"].rstrip().lower().endswith(("então...", "então…")) for t in tr))
-        tempos = [t["s"] for t in tr[1:-2]]
+        tempos = [t["s"] for t in tr if not sobre(t, hk) and not sobre(t, ct)]
         confere(f"{nome} [{rot}]: corpo em ordem", tempos == sorted(tempos))
 
 
@@ -111,7 +114,7 @@ confere_versoes("IMG 0008 automático + ganchos do meio", combos, hooks, ctas)
 recebeu = []
 def ia_falsa(corpo, n, produto=""):
     recebeu.extend(corpo)
-    return [{"s": f["s"], "e": f["e"], "texto": f["texto"], "motivos": ["IA"]} for f in corpo[:n]] + \
+    return [{"s": f["s"], "e": f["e"], "texto": f["texto"], "motivos": ["IA"]} for f in corpo[:n + 1]] + \
            [{"s": 128.86, "e": 134.72, "texto": TR["frases"][13]["texto"], "motivos": ["IA"]}]
 with mock.patch.dict(M.os.environ, {"ANTHROPIC_API_KEY": "teste"}), \
         mock.patch.object(M, "_ganchos_do_meio_ia", ia_falsa), \
@@ -122,9 +125,11 @@ confere(f"IA do meio só recebe o corpo (de {min(f['s'] for f in recebeu):.0f}s 
         recebeu and min(f["s"] for f in recebeu) > 50 and max(f["e"] for f in recebeu) < 128)
 confere(f"IMG 0008: {len(meio)} ganchos do meio, nenhum é tentativa de gancho nem CTA "
         f"({' | '.join(x['texto'][:30] for x in meio)})",
-        len(meio) == 3 and all("barato" not in x["texto"].lower() and "carrinho" not in x["texto"].lower() for x in meio))
+        len(meio) >= 2 and all("barato" not in x["texto"].lower() and "carrinho" not in x["texto"].lower() for x in meio))
+confere("gancho do meio nunca é continuação da frase anterior ('...e agora a' + 'minha última comprinha')",
+        all(not x["texto"].lower().startswith("minha última") for x in meio))
 confere_versoes("IMG 0008 com ganchos do meio da IA", combos, hooks, ctas)
-confere(f"IMG 0008: (2 ganchos + 3 do meio) x 2 CTAs = 10 versões ({len(combos)})", len(combos) == 10)
+confere(f"IMG 0008: (2 ganchos + {len(meio)} do meio) x 2 CTAs ({len(combos)} versões)", len(combos) == (2 + len(meio)) * 2)
 
 # as listas que ficaram gravadas nas 10 versões de 09/12 (com os tempos antigos): refazer qualquer uma já sai certo
 ANTIGAS = {"automatico": False, "modo": "todas",

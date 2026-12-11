@@ -940,8 +940,21 @@ def _ganchos_do_meio(frases, hooks, ctas, duracao, n=3, surpresas=(), produto=""
             escolhidos.append(c)
             if len(escolhidos) >= n:
                 break
-    # chamada para comprar nunca abre o vídeo, venha da IA ou da nota (relato 11/12)
-    escolhidos = [c for c in escolhidos if not _RE_CTA_FORTE.search(c["texto"].lower())]
+    # chamada para comprar nunca abre o vídeo, venha da IA ou da nota (relato 11/12); e o trecho precisa COMEÇAR uma
+    # frase: se a fala anterior ficou pendurada ("...e agora a" + "minha última comprinha"), tirar o trecho do meio
+    # deixaria a apresentação quebrada e abrir com ele soaria cortado
+    def continua_anterior(c):
+        ant = [f for f in frases if f["e"] <= c["s"] + 0.05]
+        if not ant:
+            return False
+        f = ant[-1]
+        return c["s"] - f["e"] < 1.5 and not re.search(r"[.?!…]$", f["texto"].strip())
+    def pendurado(c):      # termina no meio da ideia ("...e agora a")
+        t = c["texto"].strip()
+        return not re.search(r"[.?!…]$", t) or t.rstrip(".…").split()[-1].lower() in _PENDURA_HL
+    primeira = corpo[0]["s"] if corpo else None      # abrir com a 1ª fala do corpo = o vídeo normal, não é versão nova
+    escolhidos = [c for c in escolhidos if not _RE_CTA_FORTE.search(c["texto"].lower()) and not continua_anterior(c)
+                  and not pendurado(c) and abs(c["s"] - (primeira if primeira is not None else -99)) > 0.05]
     return [{"texto": c["texto"], "s": c["s"], "e": c["e"], "meio": True, "motivos": c.get("motivos", [])}
             for c in sorted(escolhidos, key=lambda c: c["s"])]
 
@@ -958,7 +971,7 @@ def _ganchos_do_meio_ia(corpo, n, produto=""):
                 f"Escolha até {n} trechos que funcionariam como GANCHO DE ABERTURA do vídeo (os 2 primeiros segundos "
                 "que prendem a pessoa): reação de surpresa ('uau', 'nossa'), preço/oferta, benefício surpreendente, "
                 "frase de impacto ou curiosidade. Cada trecho = 1 a 3 frases SEGUIDAS, de 2 a 9 segundos, que façam "
-                "sentido sozinhas (não começar com 'e/então/porque', não terminar no meio da ideia). Trechos "
+                "sentido sozinhas (começar no INÍCIO de uma frase, não começar com 'e/então/porque', não terminar no meio da ideia). Trechos "
                 "diferentes entre si. Não escolha chamada para comprar (CTA). Se nada servir, lista vazia.\n"
                 "Responda só JSON: {\"trechos\": [[i_ini, i_fim], ...]}"}])
         txt = _texto_ia(msg)
@@ -1132,7 +1145,7 @@ def _normalizar(frases, hooks, ctas, duracao):
     return hs + meio, cs
 
 
-def _conferir_versao(tr, h, c, comuns):
+def _conferir_versao(tr, h, c, comuns, frases=None):
     """Última barreira de cada versão: o corpo não pode repetir a ideia do gancho (gancho normal) nem da CTA dela
     ("dois inícios de frase iguais"). Gancho do MEIO repete de propósito: ele abre e volta no lugar dele."""
     if not tr:
@@ -1140,6 +1153,9 @@ def _conferir_versao(tr, h, c, comuns):
     out = []
     for t in tr:
         txt = t.get("texto") or ""
+        if frases is not None:
+            # o texto de um pedaço recortado é herdado do trecho inteiro: usa só as frases que estão DENTRO dele
+            txt = " ".join(f["texto"] for f in frases if f["s"] >= t["s"] - 0.1 and f["e"] <= t["e"] + 0.2)
         parecida = lambda ref: (len(_rad(txt) - comuns) <= 1.5 * max(1, len(_rad(ref) - comuns))
                                 and _mesma_ideia(txt, ref, comuns))   # trecho longo do corpo não é "repetição"
         if t.get("_parte") == "corpo" and len(txt.split()) >= 4 and (
@@ -1189,7 +1205,8 @@ def _combinacoes(plano, frases, comb, duracao, deteccao=None, meio=0, surpresas=
             fim_g, ini_c, _eg, _ec = _zonas(frases, hooks, ctas, duracao, comuns)
         hooks = hooks + _ganchos_do_meio(frases, hooks, ctas, duracao, meio, surpresas, produto,
                                          ini=fim_g or None, fim=ini_c if ctas else None, comuns=comuns)
-    # gancho do meio NÃO sai do corpo: ele abre o vídeo e aparece de novo no lugar dele na apresentação
+    # gancho do meio: abre o vídeo e SAI do lugar dele na apresentação (11/12: a mesma frase falada 2x no vídeo era
+    # justamente a reclamação; antes, de 08/12, ele ficava também no meio)
     faixas = [(x["s"] - FOLGA_INI, x["e"] + FOLGA_FIM) for x in hooks + ctas if not x.get("meio")]
     if fim_g:
         faixas.append((0.0, fim_g + FOLGA_FIM))
@@ -1204,7 +1221,7 @@ def _combinacoes(plano, frases, comb, duracao, deteccao=None, meio=0, surpresas=
         h, c = (hooks[0] if hooks else None), (ctas[0] if ctas else None)
         rem = plano.get("removidos") or []
         tr = (_faixa(plano["trechos"], h, duracao, rem) if h else []) + corpo + (_faixa(plano["trechos"], c, duracao, rem) if c else [])
-        tr = _conferir_versao(tr, h, c, comuns)
+        tr = _conferir_versao(tr, h, c, comuns, frases)
         dur = lambda xs: sum(t["e"] - t["s"] for t in xs)
         if not hooks and not ctas or dur(tr) >= dur(plano["trechos"]) - 0.3 or dur(tr) < 0.5 * dur(plano["trechos"]):
             return [(None, None, None, plano["trechos"])], hooks, ctas
@@ -1219,8 +1236,9 @@ def _combinacoes(plano, frases, comb, duracao, deteccao=None, meio=0, surpresas=
     saida = []
     for (i, h), (j, c) in pares:
         rem = plano.get("removidos") or []
-        tr = (_faixa(plano["trechos"], h, duracao, rem) if h else []) + corpo + (_faixa(plano["trechos"], c, duracao, rem) if c else [])
-        tr = _limpos(_conferir_versao(tr, h, c, comuns))
+        corpo_v = _sem_o_gancho_do_meio(corpo, h, frases) if h and h.get("meio") else corpo
+        tr = (_faixa(plano["trechos"], h, duracao, rem) if h else []) + corpo_v + (_faixa(plano["trechos"], c, duracao, rem) if c else [])
+        tr = _limpos(_conferir_versao(tr, h, c, comuns, frases))
         nome_h = ""
         if h and h.get("meio"):
             nome_h = f"Gancho do meio {sum(1 for x in hooks[:i + 1] if x.get('meio'))}"
@@ -1229,6 +1247,19 @@ def _combinacoes(plano, frases, comb, duracao, deteccao=None, meio=0, surpresas=
         rot = " + ".join(x for x in (nome_h, f"CTA {j + 1}" if c and len(ctas) > 1 else "") if x)
         saida.append((rot, i, j, tr))
     return saida, hooks, ctas
+
+
+def _sem_o_gancho_do_meio(corpo, h, frases):
+    """Tira do corpo o trecho que já abriu o vídeo (gancho do meio), cortando no silêncio entre as falas vizinhas
+    (nunca no fim/início de palavra)."""
+    antes = [f["e"] for f in frases if f["e"] <= h["s"] + 0.05]
+    depois = [f["s"] for f in frases if f["s"] >= h["e"] - 0.05]
+    a = max(h["s"] - FOLGA_INI, (max(antes) + 0.03) if antes else 0.0)
+    b = min(h["e"] + FOLGA_FIM, (min(depois) - 0.03) if depois else h["e"] + FOLGA_FIM)
+    out = _subtrair(corpo, [(a, max(a, b))])
+    for t in out:
+        t["_parte"] = "corpo"
+    return out
 
 
 def _limpos(tr):

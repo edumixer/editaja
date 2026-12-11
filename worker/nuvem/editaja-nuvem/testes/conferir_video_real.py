@@ -48,7 +48,8 @@ def versao(video_id: str, k: int):
         final = json.load(open(editor.paths(saida)[0]))
         return {"versao": rotulo or "única", "total": len(combos), "duracao": round(dur, 1),
                 "capa": plano.get("capa"),
-                "partes": [f"{t['s']:.1f}-{t['e']:.1f} {t['texto'][:90]}" for t in trechos],
+                "partes": [f"{t['s']:.1f}-{t['e']:.1f} " + " ".join(f["texto"] for f in frases if f["e"] > t["s"] + 0.2
+                                                                      and f["s"] < t["e"] - 0.2)[:110] for t in trechos],
                 "falado_no_video": [f["texto"] for f in final.get("frases", [])]}
 
 
