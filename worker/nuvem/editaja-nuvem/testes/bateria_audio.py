@@ -111,7 +111,14 @@ def rodar(video_id: str, jeito: int):
         sm = difflib.SequenceMatcher(None, base["falado"], erro["falado"], autojunk=False)
         a_mais = [" ".join(erro["falado"][c:d]) for op, a, b, c, d in sm.get_opcodes() if op in ("insert", "replace")]
         a_menos = [" ".join(base["falado"][a:b]) for op, a, b, c, d in sm.get_opcodes() if op in ("delete", "replace")]
+        # diagnóstico: o que a transcrição do vídeo com erro tem em volta do erro (tempo de cada palavra e trechos de voz)
+        t0, t1 = ini - 3, fim_frag + pausa_antes + pausa_depois + (fim_frag - ini) + 3
+        perto = [f"{w['w']}[{w['s']:.2f}-{w['e']:.2f}{' E2' if w.get('escuta2') else ''}]"
+                 for w in erro["tr"]["palavras"] if t0 <= w["s"] <= t1]
+        voz = [x for x in erro["tr"].get("trechos_voz") or [] if x[1] >= t0 and x[0] <= t1]
         return {"id": video_id, "titulo": v["titulo"], "jeito": jeito,
+                "erro_em": [round(ini + pausa_antes, 2), round(fim_frag + pausa_antes, 2)],
+                "palavras_perto": perto, "voz_perto": voz,
                 "erro_inserido": f"{' '.join(w['w'] for w in ws[k:k + L])} (pausa antes {pausa_antes}s, depois {pausa_depois}s)",
                 "frase": " ".join(w["w"] for w in ws[k:k + 10]),
                 "transcricao_viu_o_erro": viu,
