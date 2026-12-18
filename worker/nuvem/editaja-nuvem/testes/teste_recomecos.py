@@ -277,8 +277,41 @@ ouviu_inventou = lambda a, b: _w("A lente é clara, obrigado pessoal", 0.5) if a
 junto = ed.segunda_escuta([dict(w) for w in principal], voz, ouviu_inventou)
 confere("2ª escuta: palavra que não repete nada por perto (invenção) NÃO entra", not any(w.get("escuta2") for w in junto))
 sem_buraco = ed.segunda_escuta([dict(w) for w in principal], [[0.5, 1.6], [3.0, 4.8]], lambda a, b: 1 / 0)
-confere("2ª escuta: trecho sem tempo vazio nem é ouvido de novo (e erro na 2ª escuta não quebra nada)",
+confere("2ª escuta: erro na 2ª escuta não quebra nada (fica a transcrição normal)",
         len(sem_buraco) == len(principal))
+
+# 2ª ESCUTA, jeito que a 3ª rodada da bateria mostrou (tempos reais do IMG 0148 com o erro inserido): o Whisper
+# escreve a tentativa "mas também" e ENGOLE o recomeço, esticando o "tem" (0,55 s) por cima dele. Nenhum tempo vazio.
+def _t(lista):
+    return [{"w": w, "s": s, "e": e, "p": 0.95} for w, s, e in lista]
+
+principal = _t([("Traz", 9.70, 10.04), ("uma", 10.04, 10.20), ("elegância,", 10.20, 10.68), ("mas", 10.84, 10.89),
+                ("também", 10.89, 11.18), ("tem", 11.74, 12.29), ("uma", 12.29, 12.46), ("pontinha", 12.46, 13.02),
+                ("de", 13.02, 13.18), ("sexy,", 13.18, 13.57)])
+voz = [[9.766, 11.218], [11.736, 13.657]]
+ouviu = lambda a, b: (_t([("mas", 11.76, 11.86), ("também", 11.86, 12.10), ("tem", 12.10, 12.29), ("uma", 12.29, 12.46),
+                          ("pontinha", 12.46, 13.02), ("de", 13.02, 13.18), ("sexy,", 13.18, 13.57)])
+                      if a > 11 else _t([("Traz", 9.70, 10.04), ("uma", 10.04, 10.20), ("elegância,", 10.20, 10.68),
+                                         ("mas", 10.84, 10.89), ("também", 10.89, 11.18)]))
+junto = ed.segunda_escuta([dict(w) for w in principal], voz, ouviu)
+confere("2ª escuta: acha o recomeço 'mas também' escondido no 'tem' esticado (sem tempo vazio)",
+        [w["w"] for w in junto if w.get("escuta2")] == ["mas", "também"], [w["w"] for w in junto])
+m, _ = ed.limpar_tentativas(junto)
+fica = [w for w, x in zip(junto, m) if x]
+r = " ".join(w["w"] for w in fica)
+confere("2ª escuta + recomeço: fica 'Traz uma elegância, mas também tem uma pontinha de sexy,' com o 'mas também' "
+        "DEPOIS da pausa", r == "Traz uma elegância, mas também tem uma pontinha de sexy,"
+        and next(w for w in fica if w["w"] == "mas")["s"] > 11.5, r)
+# fala normal com pausa no meio da frase: a 2ª escuta ouve igual e nada muda
+ouviu_igual = lambda a, b: [dict(w) for w in principal if a - 0.05 <= (w["s"] + w["e"]) / 2 <= b + 0.05]
+igual = ed.segunda_escuta([dict(w) for w in principal], voz, ouviu_igual)
+confere("2ª escuta: quando ouve a mesma coisa, a transcrição fica igual",
+        [(w["w"], w["s"]) for w in igual] == [(w["w"], w["s"]) for w in principal])
+# 2ª escuta que escreve tudo diferente (chute do modelo) não substitui nada
+ouviu_outra = lambda a, b: _t([("bom", 11.76, 11.9), ("dia", 11.9, 12.1), ("Traz", 12.1, 12.3), ("uma", 12.3, 12.5)]) if a > 11 else []
+outra = ed.segunda_escuta([dict(w) for w in principal], voz, ouviu_outra)
+confere("2ª escuta: escuta muito diferente da 1ª não troca nada",
+        [(w["w"], w["s"]) for w in outra] == [(w["w"], w["s"]) for w in principal])
 
 # roteiro real inteiro (IMG 0008): a regra nova não pode tirar nada além do que já saía antes
 caso = json.loads((AQUI / "casos" / "img0008_transcricao.json").read_text(encoding="utf-8"))

@@ -302,21 +302,38 @@ def transcribe(video, model=None, dicas=None):
               open(tr_path, "w"), ensure_ascii=False, indent=1)
     print(f"{len(frases)} frases, {len(words)} palavras -> {tr_path}")
 
+def _esticada(w):
+    """Palavra que durou bem mais do que o tamanho dela pede ("o" com 0,57 s): o Whisper esticou a palavra por cima
+    de fala que ele não escreveu (na bateria de áudio, era o recomeço "mas também" escondido dentro do "tem")."""
+    letras = len(norm(w["w"]))
+    esperado = 0.12 + 0.07 * max(1, letras)
+    dur = w["e"] - w["s"]
+    return dur > 1.5 * esperado and dur - esperado > 0.2
+
+
 def segunda_escuta(words, chunks, ouvir, janela=10.0):
     """O Whisper "limpa" repetição: quando a pessoa fala "isso porque... isso porque a lente", ele muitas vezes
     escreve "isso porque" UMA vez só (achado na bateria de áudio de 18/12: em 24 de 40 erros inseridos com a voz real
     da Natana o pedaço repetido não aparecia na transcrição, e aí nenhuma regra de corte consegue tirá-lo).
-    Aqui, todo trecho com voz que ficou com muito tempo SEM palavra é transcrito de novo SOZINHO (sem a frase do
-    lado, ele não tem o que "juntar"). Palavras que aparecem nessa 2ª escuta, caem no tempo vazio e repetem a fala
-    de perto (até 10 s antes ou depois) entram na transcrição: são a tentativa que tinha sumido, e as regras de
-    "fica só a última" tiram ela. Palavra que não repete nada por perto não entra (evita invenção do Whisper)."""
-    novos = []
+    O que a 3ª rodada mostrou: ele escreve a TENTATIVA (o pedaço que fica pendurado antes da pausa) e "engole" o
+    recomeço, esticando a 1ª palavra depois da pausa por cima dele ("mas também" [pausa] "tem" de 0,55 s).
+    Por isso o trecho de voz é ouvido de novo SOZINHO (sem a frase do lado, ele não tem o que "juntar") quando:
+    a fala antes dele ficou pendurada (sem ponto final), ou ele tem tempo sem palavra, ou começa com palavra esticada.
+    Se a 2ª escuta tem palavras a mais que repetem a fala de perto (até 10 s antes ou depois), o trecho passa a usar
+    as palavras e os tempos da 2ª escuta: é o recomeço que tinha sumido, e as regras de "fica só a última" tiram a
+    tentativa. Palavra a mais que não repete nada por perto não entra (evita invenção do Whisper)."""
+    words = sorted(words, key=lambda w: w["s"])
+    novos_total = []
     for a, b in chunks:
         if b - a < 0.3:
             continue
-        dentro = [w for w in words if w["e"] > a and w["s"] < b]
+        dentro = [w for w in words if a - 0.05 <= (w["s"] + w["e"]) / 2 <= b + 0.05]
         coberto = sum(max(0.0, min(b, w["e"]) - max(a, w["s"])) for w in dentro)
-        if (b - a) - coberto < 0.35:
+        antes = [w for w in words if w["e"] <= a + 0.05 and (w["s"] + w["e"]) / 2 < a - 0.05]
+        pendurada = bool(antes) and a - antes[-1]["e"] <= 3.0 and a - antes[-1]["e"] >= 0.15 \
+            and not re.search(r"[.?!…]$", antes[-1]["w"])
+        esticada = any(_esticada(w) for w in dentro[:3])
+        if (b - a) - coberto < 0.35 and not pendurada and not esticada:
             continue
         try:
             ws2 = ouvir(a, b)
@@ -326,23 +343,37 @@ def segunda_escuta(words, chunks, ouvir, janela=10.0):
         t1 = [norm(w["w"]) for w in dentro]
         t2 = [norm(w["w"]) for w in ws2]
         sm = difflib.SequenceMatcher(None, t1, t2, autojunk=False)
+        extras, manter = [], []
         for op, i1, i2, j1, j2 in sm.get_opcodes():
-            if op not in ("insert", "replace") or (op == "replace" and j2 - j1 <= i2 - i1):
-                continue
-            extra = [w for w in ws2[j1:j2] if norm(w["w"])
-                     and not any(x["s"] - 0.05 <= (w["s"] + w["e"]) / 2 <= x["e"] + 0.05 for x in words + novos)]
-            if not extra:
+            if op == "delete":
+                manter += dentro[i1:i2]       # palavra que a 2ª escuta não ouviu continua
+            elif op == "insert" or (op == "replace" and j2 - j1 > i2 - i1):
+                extras.append([w for w in ws2[j1:j2] if norm(w["w"])])
+        if not dentro:
+            extras = [[w for w in ws2 if norm(w["w"])]]
+        aceitos = []
+        for ex in extras:
+            if not ex:
                 continue
             perto = [norm(x["w"]) for x in words
-                     if extra[0]["s"] - janela <= x["s"] <= extra[-1]["e"] + janela and norm(x["w"])]
-            if _cobertura([norm(w["w"]) for w in extra], perto) >= 0.8:
-                for w in extra:
-                    w["escuta2"] = True
-                novos += extra
-    if novos:
-        print(f"2ª escuta: {len(novos)} palavras que a transcrição tinha juntado:",
-              " ".join(w["w"] for w in novos))
-    return sorted(words + novos, key=lambda w: w["s"])
+                     if ex[0]["s"] - janela <= x["s"] <= ex[-1]["e"] + janela and norm(x["w"])]
+            if _cobertura([norm(w["w"]) for w in ex], perto) >= 0.8:
+                aceitos += ex
+        if not aceitos:
+            continue
+        cobertura_igual = sum(i2 - i1 for op, i1, i2, j1, j2 in sm.get_opcodes() if op == "equal")
+        if dentro and cobertura_igual < 0.6 * len(dentro):
+            continue                          # 2ª escuta muito diferente da 1ª: não confia
+        for w in aceitos:
+            w["escuta2"] = True
+        ids = {id(w) for w in dentro}
+        words = sorted([w for w in words if id(w) not in ids] + [w for w in ws2 if norm(w["w"])] + manter,
+                       key=lambda w: w["s"])
+        novos_total += aceitos
+    if novos_total:
+        print(f"2ª escuta: {len(novos_total)} palavras que a transcrição tinha juntado:",
+              " ".join(w["w"] for w in novos_total))
+    return words
 
 
 def _ajustar_ao_audio(words, chunks, max_dur=1.0):
