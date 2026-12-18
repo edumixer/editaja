@@ -1,0 +1,196 @@
+"""Testes da regra "fica só a última tentativa" para RECOMEÇOS DE FRASE (relato de 18/12, vídeo IMG 0148 da Natana:
+ficou "isso porque... isso porque ele tem..." no vídeo).
+
+Três partes:
+  1) os jeitos de errar e recomeçar que já vimos (com e sem pausa, com "...", com vírgula, no começo da fala ou
+     colado no fim da frase anterior, "por que" x "porque", palavra cortada);
+  2) GERADOS: pega frases reais de roteiro e, em cada uma, simula a pessoa errando de vários jeitos (1 a 4 palavras
+     do começo, pausa de 0,35 s a 3 s, com/sem reticências, sozinho ou colado na frase anterior). O resultado
+     tem que ser exatamente o roteiro sem o erro;
+  3) FALA NORMAL que repete palavras de propósito ("falso, falso", "muito, muito", "porque é leve, porque é bonito",
+     "para mim. Para mim ficou...") e roteiros reais inteiros: nada pode sair.
+Rodar: python testes/rodar_todos.py"""
+import os as _os, sys as _sys
+if not _sys.flags.utf8_mode:
+    import subprocess as _sp
+    raise SystemExit(_sp.call([_sys.executable, "-X", "utf8"] + _sys.argv))
+
+import itertools, json, pathlib, sys
+from unittest import mock
+
+AQUI = pathlib.Path(__file__).resolve().parent
+PACOTE = AQUI.parent
+sys.modules.setdefault("modal", mock.MagicMock())
+sys.path[:0] = [str(PACOTE / "editor"), str(PACOTE)]
+import editor as ed  # noqa: E402
+
+falhas = []
+def confere(nome, ok, detalhe=""):
+    print(("ok   " if ok else "FALHOU ") + nome + ("" if ok else f"\n        -> {detalhe}"))
+    if not ok:
+        falhas.append(nome)
+
+
+def palavras(falas):
+    """falas: [(pausa_antes, texto)] -> palavras com tempo (0,3 s por palavra, 0,05 s entre palavras)."""
+    ws, t = [], 0.5
+    for pausa, txt in falas:
+        t += pausa
+        for w in txt.split():
+            ws.append({"s": round(t, 3), "e": round(t + 0.3, 3), "w": w, "p": 0.95}); t += 0.35
+    return ws
+
+
+def ficou(falas):
+    ws = palavras(falas)
+    manter, _ = ed.limpar_tentativas(ws)
+    return " ".join(w["w"] for w, m in zip(ws, manter) if m)
+
+
+# ---------------------------------------------------------------- 1) jeitos de errar já vistos
+CASOS = [
+    ("caso real: 'Isso porque...' [pausa] 'Isso porque ele tem'",
+     [(0, "Isso porque..."), (0.8, "Isso porque ele tem uma lente clara.")], "Isso porque ele tem uma lente clara."),
+    ("'por que' x 'porque' (a transcrição escreve diferente)",
+     [(0, "Isso por que..."), (0.8, "Isso porque ele tem uma lente clara.")], "Isso porque ele tem uma lente clara."),
+    ("sem pausa: 'isso porque isso porque ele tem'",
+     [(0, "Isso porque isso porque ele tem uma lente clara.")], "isso porque ele tem uma lente clara."),
+    ("sem pausa, escrita diferente: 'isso por que isso porque'",
+     [(0, "Isso por que isso porque ele tem uma lente clara.")], "isso porque ele tem uma lente clara."),
+    ("com vírgula: 'Isso porque, isso porque ele tem'",
+     [(0, "Isso porque, isso porque ele tem uma lente clara.")], "isso porque ele tem uma lente clara."),
+    ("COLADO no fim da frase anterior: 'A lente é clara, isso porque...' [pausa] 'isso porque ele tem'",
+     [(0, "A lente é clara, isso porque..."), (1.0, "isso porque ele tem proteção UV.")],
+     "A lente é clara, isso porque ele tem proteção UV."),
+    ("colado + escrita diferente",
+     [(0, "A lente é clara, isso por que..."), (1.0, "isso porque ele tem proteção UV.")],
+     "A lente é clara, isso porque ele tem proteção UV."),
+    ("colado sem pontuação nenhuma",
+     [(0, "A lente é clara isso porque ele"), (0.9, "isso porque ele tem proteção UV.")],
+     "A lente é clara isso porque ele tem proteção UV."),
+    ("colado, 4 palavras repetidas",
+     [(0, "A lente é clara, isso porque ele tem"), (0.8, "isso porque ele tem proteção UV.")],
+     "A lente é clara, isso porque ele tem proteção UV."),
+    ("palavra cortada no meio: 'isso porque e-' / 'isso porque ele'",
+     [(0, "A lente é clara, isso porque e-"), (0.7, "isso porque ele tem proteção UV.")],
+     "A lente é clara, isso porque ele tem proteção UV."),
+    ("1 palavra de ligação: 'leve e...' [pausa] 'e não aperta'",
+     [(0, "Ela é muito leve e..."), (0.9, "e não aperta o rosto.")], "Ela é muito leve e não aperta o rosto."),
+    ("1 palavra de ligação: 'que...' [pausa] 'que não aperta'",
+     [(0, "Ela é muito leve, que..."), (0.9, "que não aperta o rosto.")], "Ela é muito leve, que não aperta o rosto."),
+    ("pausa longa (2,5 s) antes de recomeçar",
+     [(0, "Isso porque..."), (2.5, "Isso porque ele tem uma lente clara.")], "Isso porque ele tem uma lente clara."),
+    ("com 'é...' de enchimento no meio",
+     [(0, "Isso porque... é..."), (0.8, "isso porque ele tem uma lente clara.")], "isso porque ele tem uma lente clara."),
+    ("errou 2 vezes: 'isso porque...' 'isso porque...' 'isso porque ele tem'",
+     [(0, "A lente é clara, isso porque..."), (0.8, "isso porque..."), (0.8, "isso porque ele tem proteção UV.")],
+     "A lente é clara, isso porque ele tem proteção UV."),
+    ("'pra' x 'para': 'Serve pra...' [pausa] 'Serve para rosto redondo'",
+     [(0, "Serve pra..."), (0.8, "Serve para rosto redondo também.")], "Serve para rosto redondo também."),
+    ("no meio de frase longa: 'lindo porque ele' [pausa] 'porque ele tem'",
+     [(0, "Esse óculos é lindo porque ele"), (0.7, "porque ele tem um formato gatinho.")],
+     "Esse óculos é lindo porque ele tem um formato gatinho."),
+    # repetição colada do começo de uma frase: fica 1 vez só e a frase continua natural
+    ("repetição colada: 'esse detalhe, esse detalhe dourado'",
+     [(0, "Olha esse detalhe,"), (0.5, "esse detalhe dourado é o que deixa ele chique.")],
+     "Olha esse detalhe dourado é o que deixa ele chique."),
+    ("repetição colada: 'todo dia, todo dia mesmo'",
+     [(0, "Eu uso todo dia,"), (0.4, "todo dia mesmo, e ele continua perfeito.")],
+     "Eu uso todo dia mesmo, e ele continua perfeito."),
+]
+for nome, falas, esperado in CASOS:
+    r = ficou(falas)
+    confere(nome, r == esperado, r)
+
+# ---------------------------------------------------------------- 2) erros gerados em frases reais de roteiro
+ROTEIRO = [
+    "Isso porque ele tem uma lente clara que deixa o olhar mais aberto.",
+    "Esse aqui é um dos modelinhos mais vendidos da marca.",
+    "O que eu gosto é que ele consegue acompanhar aqui na lateral.",
+    "Ele também tem proteção contra raios UV.",
+    "É um óculos extremamente estruturado e super firme.",
+    "Serve para rosto quadrado e para rosto redondo.",
+    "Eu já tinha outros óculos da marca e sou apaixonada.",
+    "Então eu vou tentar deixar no carrinho laranja em cima do meu nome.",
+    "Porque com essa promoção de final de ano pode esgotar todas as cores.",
+    "Vem com essa case de couro que é a marca registrada.",
+    "Que é a loja oficial do TikTok.",
+    "E olha esses detalhes dourados na lateral.",
+    "Tá tão barato que tem gente duvidando que seja original.",
+    "Pra quem tem o rosto mais largo ele fica perfeito.",
+]
+ANTES = "A lente é clara"
+LIGACAO = ed.PENDURADAS | ed.CONECTIVOS | ed.NOVA_ORACAO
+total = certos = 0
+erros = []
+for frase, L, pausa, fim, colado in itertools.product(ROTEIRO, (1, 2, 3, 4), (0.35, 0.8, 1.5, 3.0),
+                                                       ("...", ",", ""), (False, True)):
+    ws = frase.split()
+    if L >= len(ws) - 2:
+        continue
+    if L == 1 and ed.norm(ws[0]) not in LIGACAO:
+        continue        # 1 palavra solta que não é de ligação ("Esse... esse aqui") é coberta por outra regra
+    pedaco = " ".join(ws[:L]).rstrip(".,") + fim
+    pedaco = pedaco.replace("porque", "por que") if L >= 2 and "porque" in pedaco.lower() and fim == "..." else pedaco
+    if colado:
+        falas = [(0, ANTES + ", " + pedaco[0].lower() + pedaco[1:]), (pausa, frase[0].lower() + frase[1:])]
+        esperado = ANTES + ", " + frase[0].lower() + frase[1:]
+    else:
+        falas = [(0, ANTES + "."), (0.8, pedaco), (pausa, frase)]
+        esperado = ANTES + ". " + frase
+    total += 1
+    r = ficou(falas)
+    if r == esperado:
+        certos += 1
+    else:
+        erros.append(f"{falas} -> {r}")
+confere(f"erros gerados em frases de roteiro: {certos} de {total} corrigidos", certos == total,
+        "\n           ".join(erros[:8]))
+
+# ---------------------------------------------------------------- 3) fala normal: nada pode sair
+NORMAIS = [
+    [(0, "Falso, falso."), (0.8, "Esse aqui é o original.")],
+    [(0, "É muito, muito bom.")],
+    [(0, "Eu amei porque é leve,"), (0.5, "porque é bonito e porque é barato.")],
+    [(0, "Comprei um para mim."), (0.8, "Para mim ficou perfeito.")],
+    [(0, "Essa é a cor marrom."), (0.8, "A cor marrom é a mais vendida.")],
+    [(0, "Serve para rosto quadrado"), (0.5, "e serve para rosto redondo.")],
+    [(0, "Sabe por quê?"), (0.6, "Porque ele não pesa nada.")],
+    [(0, "Ele é leve."), (0.6, "Leve de verdade, você nem sente no rosto.")],
+    [(0, "Tem na cor preta, tem na cor marrom e tem na cor dourada.")],
+    [(0, "Esse é falso, esse é falso"), (0.6, "e esse aqui é o original.")],
+    [(0, "Ele é lindo,"), (0.4, "é confortável e é barato.")],
+    [(0, "Corre, corre que vai acabar.")],
+    [(0, "Tem na cor preta."), (0.6, "Tem na cor marrom."), (0.6, "E tem na cor dourada.")],
+    [(0, "Serve para rosto quadrado."), (0.6, "Serve para rosto redondo.")],
+    [(0, "Ele é leve,"), (0.6, "ele é bonito"), (0.5, "e ele é barato.")],
+    [(0, "Primeiro ponto, a qualidade."), (0.7, "Segundo ponto, o preço.")],
+]
+for falas in NORMAIS:
+    esperado = " ".join(t for _, t in falas)
+    r = ficou(falas)
+    confere(f"fala normal fica inteira: {esperado[:60]}", r == esperado, r)
+
+# roteiros sem erro montados ao acaso com as frases acima (ordem, pausas e pontuação diferentes): nada pode sair
+import random
+rnd = random.Random(18122026)
+cortou = []
+for _ in range(400):
+    frs = rnd.sample(ROTEIRO, 6)
+    falas = [(0 if k == 0 else rnd.choice((0.3, 0.5, 0.8, 1.2, 2.0)),
+              f if rnd.random() < 0.6 else f.rstrip(".") + ",") for k, f in enumerate(frs)]
+    esperado = " ".join(t for _, t in falas)
+    r = ficou(falas)
+    if r != esperado:
+        cortou.append(f"{esperado} -> {r}")
+confere(f"400 roteiros sem erro: nenhuma fala boa cortada ({400 - len(cortou)} de 400 inteiros)", not cortou,
+        "\n           ".join(cortou[:5]))
+
+# roteiro real inteiro (IMG 0008): a regra nova não pode tirar nada além do que já saía antes
+caso = json.loads((AQUI / "casos" / "img0008_transcricao.json").read_text(encoding="utf-8"))
+_, rem = ed.limpar_tentativas([dict(w) for w in caso["palavras"]], voz=caso.get("trechos_voz"))
+novos = [r for r in rem if r["motivo"] == "recomeço do fim da fala"]
+confere("vídeo real IMG 0008: a regra nova não tira nenhuma fala boa", not novos, novos)
+
+print("\n" + ("TUDO OK" if not falhas else f"{len(falhas)} FALHA(S)"))
+sys.exit(1 if falhas else 0)
