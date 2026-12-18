@@ -223,6 +223,45 @@ combos, hooks, ctas = montar(dupla)
 confere(f"CTA gravada 2x: 'carrinho laranja' aparece 1x em cada versão ({[conta(tr, 'carrinho laranja') for *_, tr in combos]})",
         all(conta(tr, "carrinho laranja") == 1 and texto(tr).rstrip(".").endswith("garantir o seu") for *_, tr in combos))
 
+# ================================================================= caso real IMG 0148 (relato de 18/12)
+# Óculos Ryu, 90 s. Ela errou e recomeçou 4 vezes: "um dos formatos mais vendidos, esse aqui é um dos modelinhos
+# mais vendidos", "Cat Eye, traz" [3 s] "Traz uma elegância", "isso porque o..." "Isso porque a lente" (o que ficou
+# no vídeo dela) e "logo pode esgotar, logo pode esgotar todas as cores". Confere PALAVRA POR PALAVRA, pelo tempo,
+# o que cada versão fala, montando as versões como a produção montou (ganchos/CTA/gancho do meio de 12/12).
+TR2 = json.load(open(AQUI / "casos" / "img0148_transcricao.json", encoding="utf-8"))
+DUR2 = 90.1217
+PLANO2 = plano_de(TR2, DUR2)
+_, _, FRASES2 = ed.limpar(TR2)
+
+
+def falado(tr):
+    """As palavras da transcrição do bruto que tocam no vídeo montado, na ordem em que tocam."""
+    out = []
+    for t in tr:
+        out += [ed.norm(w["w"]) for w in TR2["palavras"] if t["s"] <= (w["s"] + w["e"]) / 2 <= t["e"]]
+    return " ".join(x for x in out if x)
+
+
+fixas = {"automatico": False, "modo": "todas",
+         "hooks": [{"s": 11.97, "e": 22.11, "texto": "Eu já tinha outros óculos da Ryu, sou apaixonada porque é uma marca que entrega muita qualidade com preço muito justo, mas eu comprei sempre aqui no carrinho laranja, que é a loja oficial do TikTok."},
+                   {"s": 29.67, "e": 35.37, "texto": "Esse aqui é um dos modelinhos mais vendidos da marca, porque ele é esse Cat Eye, traz"},
+                   {"s": 61.124, "e": 67.644, "meio": True, "texto": "É um óculos extremamente estruturado, super firme e olha essa lente como é uma lente bem confortável para enxergar."}],
+         "ctas": [{"s": 71.59, "e": 89.23, "texto": "Essa cor que eu peguei é a cor marrom com dourado, só que no momento que eu tô gravando esse vídeo a cor tinha esgotado, então eu vou tentar deixar em cima do meu nome, se aparecer o carrinho laranja Pra você, aproveita pra escolher a sua cor favorita, porque com essa promoção que a Rio colocou no final de ano, Logo pode esgotar todas as cores."}]}
+for nome, comb in (("como foi feito em 12/12", fixas), ("automático", {"automatico": True, "modo": "todas"})):
+    combos2, hooks2, ctas2 = M._combinacoes(PLANO2, FRASES2, comb, DUR2, meio=0 if comb is fixas else 3)
+    confere(f"IMG 0148 {nome}: gerou {len(combos2)} versões", len(combos2) >= 1)
+    for rot, hi, ci, tr in combos2:
+        f = falado(tr)
+        r = f"IMG 0148 {nome} [{rot or 'única'}]"
+        confere(f"{r}: 'isso porque' 1 vez só, sem o 'isso porque o...'", f.count("isso porque") == 1 and "isso porque o isso" not in f)
+        confere(f"{r}: 'traz' 1 vez só ('traz uma elegância')", f.count("traz") == 1 and "traz uma elegancia" in f)
+        confere(f"{r}: 'logo pode esgotar' 1 vez só", f.count("logo pode esgotar") == 1)
+        confere(f"{r}: sem 'um dos formatos' (a tentativa trocada)", "formatos" not in f)
+        confere(f"{r}: nenhum pedaço da apresentação perdido",
+                all(x in f for x in ("isso porque a lente dele e uma lente mais clara", "rosto redondo",
+                                     "extremamente estruturado", "escolher a sua cor favorita", "todas as cores")))
+        confere(f"{r}: termina com a CTA", f.endswith("todas as cores"))
+
 # rótulos para as versões
 print("\n" + ("TUDO OK" if not falhas else f"{len(falhas)} FALHA(S)"))
 sys.exit(1 if falhas else 0)

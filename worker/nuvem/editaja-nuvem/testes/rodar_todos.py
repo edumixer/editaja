@@ -9,7 +9,7 @@ if not _sys.flags.utf8_mode:          # Windows: força UTF-8 (acentos da transc
 import pathlib, subprocess, sys
 
 AQUI = pathlib.Path(__file__).resolve().parent
-TESTES = ["teste_cortes_ganchos.py", "teste_versoes.py", "teste_regras_fixas.py"]
+TESTES = ["teste_cortes_ganchos.py", "teste_recomecos.py", "teste_versoes.py", "teste_regras_fixas.py"]
 falhou = []
 for t in TESTES:
     print(f"\n===== {t}")
