@@ -534,18 +534,27 @@ def limpar_tentativas(words, janela=25.0, voz=None):
     #     "porque", "pra" e "para" contam igual. Frase terminada com . ? ! ("Comprei para mim. Para mim ficou...")
     #     é frase de verdade e não é tocada; palavra de ênfase ("muito, muito", "falso, falso") também não.
     ativos = [u for u in un if manter[u[0]] and not _so_enchimento(u, toks)]
-    for ua, ub in zip(ativos, ativos[1:]):
-        if not manter[ua[-1]] or not manter[ub[0]]:
+    for pos in range(1, len(ativos)):
+        ub = ativos[pos]
+        # a tentativa pode ter ficado quebrada em pedaços ("mais marcado, | ainda..." / "mais marcado, | ainda assim"):
+        # junta com até 2 pedaços anteriores, sem atravessar um fim de frase
+        ua = [i for u in ativos[max(0, pos - 3):pos] for i in u if manter[i]]
+        if not ua or not manter[ub[0]]:
             continue
         gap = words[ub[0]]["s"] - words[ua[-1]]["e"]
         ultima = words[ua[-1]]["w"].rstrip()
         if gap > 8.0 or (re.search(r"[.?!]$", ultima) and not ultima.endswith(("...", "…"))):
             continue
-        k = _fim_recomecado(ua, ub, toks, words)
+        # o recomeço pode estar quebrado em vários pedaços ("Isso porque..." [pausa] "Isso porque a lente"):
+        # compara com a fala seguinte inteira (até 3 pedaços)
+        ub_ext = [i for u in ativos[pos:pos + 3] for i in u if manter[i]]
+        k = _fim_recomecado(ua, ub_ext, toks, words)
         if not k:
             continue
+        if any(re.search(r"[.?!]$", words[i]["w"]) and not words[i]["w"].endswith(("...", "…")) for i in ua[-k:-1]):
+            continue      # a parte repetida atravessa um fim de frase: são frases diferentes
         cauda = [toks[i] for i in ua[-k:]]
-        if set(cauda) <= PALAVRAS_PROTEGIDAS or _contraste(cauda, [toks[i] for i in ub[:k + 2]]):
+        if set(cauda) <= PALAVRAS_PROTEGIDAS or _contraste(cauda, [toks[i] for i in ub_ext[:k + 2]]):
             continue
         if k == 1 and not ((cauda[0] in PENDURADAS | CONECTIVOS | NOVA_ORACAO and gap >= 0.3)
                            or (not re.search(r"[.,;:?!…]$", ultima) and gap >= 1.0 and len(cauda[0]) >= 3)):
@@ -581,7 +590,11 @@ def limpar_tentativas(words, janela=25.0, voz=None):
                 fw = words[ua[-1]]
                 fechado = (re.search(r"[.?!,;]$", fw["w"]) and not fw["w"].endswith(("...", "…"))
                            and ta[-1] not in PENDURADAS and fw.get("p", 1.0) >= 0.5)
-                if fechado and _so_troca_o_fim(ta, seguinte):
+                if fechado and _so_troca_o_fim(ta, seguinte, _tam_frase(words, toks, ub[0])):
+                    eh = False
+                # frase fechada de comparação ("Esse aqui é falso," [pausa] "e esse aqui é falso também."): cada
+                # "falso" é dito de propósito (uma imagem por "falso"), nunca é tentativa
+                if fechado and set(ta) & COMPARACAO:
                     eh = False
             if eh and _contraste(ta, seguinte[:len(ta) + 2]):
                 eh = False   # "esse aqui é falso ... esse aqui é o original": comparação proposital, não erro
@@ -589,7 +602,7 @@ def limpar_tentativas(words, janela=25.0, voz=None):
                 # fala de verdade entre a tentativa e o refazer (> 2 palavras de outro assunto) = não é tentativa
                 meio = [toks[i] for u in un[a + 1:b] if manter[u[0]] for i in u
                         if not (len(u) > 1 and toks[u[0]] == ta[0])]
-                if len(meio) > 2:
+                if len(meio) > 2 and not _meio_atrapalhado(words, toks, un[a + 1:b], ta, tb, ub):
                     break
                 fim = ub[0] if words[ub[0]]["s"] - words[ua[0]]["s"] <= 15 else ua[-1] + 1
                 tirar(ua[0], fim, "tentativa repetida")
@@ -619,7 +632,7 @@ def limpar_tentativas(words, janela=25.0, voz=None):
             fw = words[ua[-1]]
             fechado = (re.search(r"[.?!,;]$", fw["w"]) and not fw["w"].endswith(("...", "…"))
                        and toks[ua[-1]] not in PENDURADAS and fw.get("p", 1.0) >= 0.5)
-            if fechado and _so_troca_o_fim(ta, seg):
+            if fechado and (_so_troca_o_fim(ta, seg, _tam_frase(words, toks, ub[0])) or set(ta) & COMPARACAO):
                 continue   # frase fechada que só começa igual = lista ("Tem na cor preta. Tem na cor marrom.")
             if len(meio) <= 2 and _cobertura(ta, seg) >= 0.7 and len(seg) >= len(ta) - 1 and not _contraste(ta, seg):
                 tirar(ua[0], ua[-1] + 1, "tentativa refeita depois")
@@ -756,6 +769,13 @@ def limpar_tentativas(words, janela=25.0, voz=None):
                 if achou:
                     break
         i = i + 1
+    # 2b) palavrinha dobrada sem pausa ("esse óculos aqui, aqui, inclusive", IMG 4954): sai a 1ª. Só palavras de
+    #     apoio; "muito, muito", "falso, falso", "corre, corre" e "não, não" são de propósito e ficam.
+    for i in range(n - 1):
+        cru = lambda k: re.sub(r"[^\w]", "", words[k]["w"].lower())    # com acento: "e" (conjunção) != "é" (verbo)
+        if (manter[i] and manter[i + 1] and toks[i] and cru(i) == cru(i + 1) and toks[i] in DOBRA_TIRA
+                and words[i + 1]["s"] - words[i]["e"] < 0.6 and not re.search(r"[.?!]$", words[i]["w"])):
+            tirar(i, i + 1, "palavra dobrada")
     # 1f) conectivo solto no FIM de uma fala, antes de uma parada longa ("...com qualquer look, então..." [9 s]):
     #     a pessoa ia continuar e parou. Sozinho ele emendava na parte seguinte do vídeo ("então a Saint Germain não
     #     trabalha...", achado em 11/12 no vídeo exportado). Sai só a palavra; o resto da fala fica.
@@ -770,6 +790,8 @@ def limpar_tentativas(words, janela=25.0, voz=None):
     removidos.sort(key=lambda r: r["s"])
     return manter, removidos
 
+DOBRA_TIRA = {"aqui", "ali", "la", "o", "a", "os", "as", "um", "uma", "de", "da", "do", "que", "e", "eu", "ele",
+              "ela", "pra", "para", "com", "no", "na", "esse", "essa", "isso", "se", "me", "ta", "tipo", "ai"}
 SOLTO_FIM = {"entao", "e", "ai", "mas", "tipo", "porque", "que"}
 
 _ESCRITA = {"pra": "para", "pro": "parao", "pros": "paraos", "pras": "paraas", "ta": "esta", "to": "estou",
@@ -781,12 +803,47 @@ def _junto(toks):
     return "".join(_ESCRITA.get(t, t) for t in toks)
 
 
-def _so_troca_o_fim(ta, tb):
+def _meio_atrapalhado(words, toks, unidades, ta, tb, ub):
+    """Entre a 1ª tentativa e o refazer a pessoa continuou um pouco, se enrolou e PAROU para recomeçar do zero.
+    Caso real (IMG 4954): "é aquele óculos elegante. Pra uma mulher mais tradicional, não é tradicional." [3 s]
+    "é aquele óculos elegante para uma mulher mais clássica." Vale só quando:
+      - o refazer começa repetindo a 1ª fala INTEIRA (ela recomeçou do mesmo ponto);
+      - o meio é curto (até 12 palavras), sem pergunta no fim ("..., não é?" é fala normal);
+      - o meio mostra que ela se enrolou: palavra que a transcrição não entendeu, "blá blá"/"ahn", reticências
+        ou autocorreção ("não é", "não, é");
+      - ela parou (>= 1 s) antes de recomeçar."""
+    idx = [i for u in unidades for i in u]
+    if not idx or len(idx) > 12 or len(ta) < 2 or tb[:len(ta)] != ta:
+        return False
+    ultima = words[idx[-1]]["w"].rstrip()
+    if ultima.endswith("?") or words[ub[0]]["s"] - words[idx[-1]]["e"] < 1.0:
+        return False
+    tm = [toks[i] for i in idx]
+    enrolou = (any(words[i].get("p", 1.0) < 0.5 for i in idx) or any(t in ENCHIMENTO for t in tm)
+               or ultima.endswith(("...", "…", "-"))
+               or any(tm[k] == "nao" and tm[k + 1] == "e" for k in range(len(tm) - 1)))
+    return enrolou
+
+
+def _tam_frase(words, toks, i0):
+    """Quantas palavras tem a frase que começa em i0 (até o . ? ! que a fecha)."""
+    n = 0
+    for k in range(i0, min(len(words), i0 + 40)):
+        n += bool(toks[k])
+        if re.search(r"[.?!]$", words[k]["w"]) and not words[k]["w"].endswith(("...", "…")):
+            break
+    return n
+
+
+def _so_troca_o_fim(ta, tb, nb=None):
     """Lista falada: as duas falas são iguais menos a ÚLTIMA palavra ("Tem na cor preta." / "Tem na cor marrom.",
     "Serve para rosto quadrado." / "Serve para rosto redondo."). Quando a 1ª fala é fechada (termina em . , ! ?)
     isso é fala de verdade e não tentativa. Erro trocando mais coisa ("Que seja pancada e difícil," / "que seja um
     presentaço") continua sendo tentativa."""
     n = len(ta)
+    if nb is not None and nb > n + 2:
+        return False   # a 2ª frase vai bem além (refez e completou): "Vem com essa aqui." / "Vem com essa case para
+                       # você proteger o seu óculos." (IMG 4954) é tentativa, não lista
     return n >= 2 and len(tb) >= n and ta[:-1] == tb[:n - 1] and _junto(ta[-1:]) != _junto(tb[n - 1:n])
 
 
