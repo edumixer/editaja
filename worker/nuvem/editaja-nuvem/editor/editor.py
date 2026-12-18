@@ -547,8 +547,10 @@ def limpar_tentativas(words, janela=25.0, voz=None):
         cauda = [toks[i] for i in ua[-k:]]
         if set(cauda) <= PALAVRAS_PROTEGIDAS or _contraste(cauda, [toks[i] for i in ub[:k + 2]]):
             continue
-        if k == 1 and (cauda[0] not in PENDURADAS | CONECTIVOS | NOVA_ORACAO or gap < 0.3):
-            continue      # 1 palavra só conta se for de ligação ("e... e não aperta", "que... que deixa")
+        if k == 1 and not ((cauda[0] in PENDURADAS | CONECTIVOS | NOVA_ORACAO and gap >= 0.3)
+                           or (not re.search(r"[.,;:?!…]$", ultima) and gap >= 1.0 and len(cauda[0]) >= 3)):
+            continue      # 1 palavra só conta se for de ligação ("e... e não aperta", "que... que deixa") ou se a
+                          # pessoa parou nela sem fechar a frase e recomeçou com ela ("Cat Eye, traz" [3 s] "Traz uma")
         tirar(ua[-k], ua[-1] + 1, "recomeço do fim da fala")
     # o que já saiu não conta mais nas regras seguintes (o pedaço "A lente é clara, isso porque..." vira só
     # "A lente é clara," e não é mais confundido com uma tentativa da frase seguinte)
@@ -733,6 +735,13 @@ def limpar_tentativas(words, janela=25.0, voz=None):
                         # olhar" e "com qualquer personalidade, com qualquer look" (relato de 11/12).
                         meio_ws = words[i + L:j]
                         prefixo = toks[j + L:j + L + (d - L)] == toks[i + L:j]
+                        # trocou 1 palavra e repetiu o resto ("um dos FORMATOS mais vendidos, esse aqui é um dos
+                        # MODELINHOS mais vendidos da marca", IMG 0148): metade ou mais do resto reaparece na 2ª vez
+                        # (e a ÚLTIMA palavra da 1ª vez também reaparece; senão é lista: "tem na cor preta, tem na cor marrom")
+                        meio_t, resto2 = toks[i + L:j], toks[j + L:j + d]
+                        iguais = sum(1 for a, b in zip(meio_t, resto2) if a == b)
+                        prefixo = prefixo or (d - L >= 2 and len(resto2) == d - L and iguais * 2 >= d - L
+                                              and meio_t[-1] == resto2[-1])
                         duvida = len(meio_ws) == 1 and (meio_ws[0].get("p", 1.0) < 0.5
                                                         or meio_ws[0]["w"].endswith(("-", "…", "...")))
                         if not (prefixo or duvida):
@@ -793,6 +802,11 @@ def _fim_recomecado(ua, ub, toks, words):
                 return k
         ultima = words[ua[-1]]
         hifen = ultima["w"].rstrip().endswith("-")
+        # parou numa palavra de ligação e recomeçou trocando ela: "isso porque o..." / "Isso porque a lente" (IMG 0148)
+        if k >= 3 and (toks[ua[-1]] in PENDURADAS or ultima["w"].rstrip().endswith(("...", "…", "-"))):
+            ini = _junto(cauda[:-1])
+            if any(_junto(tb[:m]) == ini and len(tb) > m for m in range(max(1, k - 3), min(len(tb), k + 1) + 1)):
+                return k
         if k >= 2 and (len(cauda[-1]) >= 2 or hifen):
             cortada = hifen or ultima["w"].rstrip().endswith(("...", "…")) or ultima.get("p", 1.0) < 0.5
             inicio = _junto(cauda[:-1])
