@@ -543,7 +543,8 @@ def limpar_tentativas(words, janela=25.0, voz=None):
             continue
         gap = words[ub[0]]["s"] - words[ua[-1]]["e"]
         ultima = words[ua[-1]]["w"].rstrip()
-        if gap > 8.0 or (re.search(r"[.?!]$", ultima) and not ultima.endswith(("...", "…"))):
+        fechou = bool(re.search(r"[.?!]$", ultima)) and not ultima.endswith(("...", "…"))
+        if gap > 8.0:
             continue
         # o recomeço pode estar quebrado em vários pedaços ("Isso porque..." [pausa] "Isso porque a lente"):
         # compara com a fala seguinte inteira (até 3 pedaços)
@@ -551,6 +552,14 @@ def limpar_tentativas(words, janela=25.0, voz=None):
         k = _fim_recomecado(ua, ub_ext, toks, words)
         if not k:
             continue
+        if fechou:
+            # a transcrição pôs ponto porque ela parou ("...ciclo menstrual, entre várias outras funcionalidades."
+            # [2 s] "entre várias outras funcionalidades para você usar"). Só vale se a parte repetida é uma ORAÇÃO
+            # que começou depois de vírgula, com 3+ palavras e a 2ª vez continua. "Comprei um para mim. Para mim
+            # ficou perfeito" e "Essa é a cor marrom. A cor marrom é..." são frases de verdade e ficam.
+            antes_cauda = words[ua[-k] - 1]["w"].rstrip() if ua[-k] > 0 else "."
+            if not (k >= 3 and antes_cauda.endswith((",", ";")) and len(ub_ext) > k):
+                continue
         if any(re.search(r"[.?!]$", words[i]["w"]) and not words[i]["w"].endswith(("...", "…")) for i in ua[-k:-1]):
             continue      # a parte repetida atravessa um fim de frase: são frases diferentes
         cauda = [toks[i] for i in ua[-k:]]

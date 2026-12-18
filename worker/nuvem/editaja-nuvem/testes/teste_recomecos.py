@@ -15,7 +15,7 @@ if not _sys.flags.utf8_mode:
     import subprocess as _sp
     raise SystemExit(_sp.call([_sys.executable, "-X", "utf8"] + _sys.argv))
 
-import itertools, json, pathlib, sys
+import itertools, json, pathlib, re, sys
 from unittest import mock
 
 AQUI = pathlib.Path(__file__).resolve().parent
@@ -98,6 +98,13 @@ CASOS = [
      [(0, "Tem detalhes no prateado."), (0.6, "É aquele óculos elegante."), (0.4, "Pra uma mulher mais tradicional, não é tradicional."),
       (3.4, "É aquele óculos elegante para uma mulher mais clássica.")],
      "Tem detalhes no prateado. É aquele óculos elegante para uma mulher mais clássica."),
+    ("bateria de áudio: a transcrição pôs ponto no erro ('funcionalidades.' [2 s] 'entre várias outras funcionalidades para')",
+     [(0, "Como estresse, ciclo menstrual, entre várias outras funcionalidades."),
+      (2.0, "Entre várias outras funcionalidades para você usar.")],
+     "Como estresse, ciclo menstrual, Entre várias outras funcionalidades para você usar."),
+    ("bateria de áudio: 'espumando pela boca, porque dá uma.' [1,2 s] 'Porque dá uma olhada'",
+     [(0, "Deve estar espumando pela boca, porque dá uma."), (1.2, "Porque dá uma olhada no preço.")],
+     "Deve estar espumando pela boca, Porque dá uma olhada no preço."),
     ("IMG 4954: palavra dobrada 'esse óculos aqui, aqui, inclusive'",
      [(0, "Esse óculos aqui, aqui, inclusive é um óculos poderoso.")], "Esse óculos aqui, inclusive é um óculos poderoso."),
     # repetição colada do começo de uma frase: fica 1 vez só e a frase continua natural
@@ -199,6 +206,38 @@ for _ in range(400):
         cortou.append(f"{esperado} -> {r}")
 confere(f"400 roteiros sem erro: nenhuma fala boa cortada ({400 - len(cortou)} de 400 inteiros)", not cortou,
         "\n           ".join(cortou[:5]))
+
+# ERROS INSERIDOS NA FALA REAL DELA: em cada começo de frase das transcrições reais (palavras e tempos de verdade),
+# copia de 2 a 4 palavras e cola antes, como quem erra e recomeça (com "...", com vírgula ou sem nada; pausa de
+# 0,4 s a 2 s). O resultado tem que ser EXATAMENTE a fala sem o erro, igual à edição do vídeo sem erro.
+def _fala(ws, m):
+    return " ".join(ed.norm(w["w"]) for w, x in zip(ws, m) if x)
+
+
+tot = certos = 0
+erros_reais = []
+for arq in sorted((AQUI / "casos").glob("*_transcricao.json")):
+    base = json.loads(arq.read_text(encoding="utf-8"))["palavras"]
+    mb, _ = ed.limpar_tentativas([dict(w) for w in base])
+    for k in range(1, len(base) - 6):
+        if not mb[k] or not (re.search(r"[.?!,]$", base[k - 1]["w"]) or base[k]["s"] - base[k - 1]["e"] > 0.25):
+            continue
+        for L, fim, pausa in itertools.product((2, 3, 4), ("...", "", ","), (0.4, 1.0, 2.0)):
+            if any(re.search(r"[.?!]$", w["w"]) for w in base[k:k + L]):
+                continue
+            frag = [dict(w) for w in base[k:k + L]]
+            frag[-1]["w"] = re.sub(r"[.,…]+$", "", frag[-1]["w"]) + fim
+            d = frag[-1]["e"] - frag[0]["s"] + pausa
+            novo = base[:k] + frag + [dict(w, s=w["s"] + d, e=w["e"] + d) for w in base[k:]]
+            m, _ = ed.limpar_tentativas([dict(w) for w in novo])
+            tot += 1
+            if _fala(novo, m) == _fala(base, mb):
+                certos += 1
+            else:
+                erros_reais.append(f"{arq.name}: '{' '.join(w['w'] for w in frag)}' antes de "
+                                   f"'{' '.join(w['w'] for w in base[k:k + 8])}'")
+confere(f"erros inseridos na fala real dela: {certos} de {tot} corrigidos", certos == tot,
+        "\n           ".join(erros_reais[:8]))
 
 # roteiro real inteiro (IMG 0008): a regra nova não pode tirar nada além do que já saía antes
 caso = json.loads((AQUI / "casos" / "img0008_transcricao.json").read_text(encoding="utf-8"))
