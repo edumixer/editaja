@@ -335,6 +335,22 @@ junto = ed.segunda_escuta([dict(w) for w in principal], voz, ouviu)
 confere("2ª escuta: palavra da borda que já está na transcrição não entra duplicada",
         [w["w"] for w in junto] == [w["w"] for w in principal], [w["w"] for w in junto])
 
+# 2ª escuta escreve "está" onde a 1ª escreveu "tá" (bateria 5, IMG 4553): "e o preço" [pausa] "E o preço tá tão bom"
+principal = _t([("Black", 7.90, 8.10), ("Friday", 8.10, 8.52), ("e", 8.52, 8.82), ("o", 8.82, 8.90), ("preço", 8.90, 9.10),
+                ("tá", 10.50, 10.98), ("tão", 10.98, 11.20), ("bom", 11.20, 11.42), ("que", 11.42, 11.56),
+                ("os", 11.56, 11.68), ("estoques", 11.68, 12.06), ("já", 12.06, 12.22), ("estão", 12.22, 12.44),
+                ("voando,", 12.44, 13.26)])
+voz = [[7.8, 8.574], [8.795, 9.108], [10.497, 13.361]]
+ouviu = lambda a, b: _t([("E", 10.50, 10.60), ("o", 10.60, 10.66), ("preço", 10.66, 10.90), ("está", 10.90, 11.00),
+                         ("tão", 11.00, 11.20), ("bom", 11.20, 11.42), ("que", 11.42, 11.56), ("os", 11.56, 11.68),
+                         ("estoques", 11.68, 12.06), ("já", 12.06, 12.22), ("estão", 12.22, 12.44),
+                         ("voando.", 12.44, 13.26)]) if a > 10 else [dict(w) for w in principal if a - 0.05 <= (w["s"] + w["e"]) / 2 <= b + 0.05]
+junto = ed.segunda_escuta([dict(w) for w in principal], voz, ouviu)
+m, _ = ed.limpar_tentativas(junto)
+r = " ".join(w["w"] for w, x in zip(junto, m) if x)
+confere("2ª escuta com 'está' no lugar de 'tá': acha o recomeço 'E o preço' e fica só ele",
+        r.startswith("Black Friday E o preço está tão bom") and r.count("preço") == 1, r)
+
 # roteiro real inteiro (IMG 0008): a regra nova não pode tirar nada além do que já saía antes
 caso = json.loads((AQUI / "casos" / "img0008_transcricao.json").read_text(encoding="utf-8"))
 _, rem = ed.limpar_tentativas([dict(w) for w in caso["palavras"]], voz=caso.get("trechos_voz"))

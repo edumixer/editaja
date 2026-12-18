@@ -323,6 +323,12 @@ def _esticada(w):
     return dur > 1.5 * esperado and dur - esperado > 0.2
 
 
+def _falada(w):
+    """Palavra normalizada com a forma escrita aberta ("tá" -> "esta", "pra" -> "para")."""
+    t = norm(w)
+    return _ESCRITA.get(t, t)
+
+
 def segunda_escuta(words, chunks, ouvir, janela=10.0, log=None):
     """O Whisper "limpa" repetição: quando a pessoa fala "isso porque... isso porque a lente", ele muitas vezes
     escreve "isso porque" UMA vez só (achado na bateria de áudio de 18/12: em 24 de 40 erros inseridos com a voz real
@@ -358,8 +364,8 @@ def segunda_escuta(words, chunks, ouvir, janela=10.0, log=None):
             return any(norm(x["w"]) == norm(w["w"]) and min(x["e"], w["e"]) - max(x["s"], w["s"])
                        > 0.3 * min(x["e"] - x["s"], w["e"] - w["s"]) for x in fora)
         ws2 = [w for w in ws2 if norm(w["w"]) and a - 0.05 <= (w["s"] + w["e"]) / 2 <= b + 0.05 and not _repetida(w)]
-        t1 = [norm(w["w"]) for w in dentro]
-        t2 = [norm(w["w"]) for w in ws2]
+        t1 = [_falada(w["w"]) for w in dentro]     # "tá" = "está", "pra" = "para": a 2ª escuta escreve diferente
+        t2 = [_falada(w["w"]) for w in ws2]
         if log is not None:     # registro para conferir depois (fica no json da transcrição)
             log.append({"trecho": [round(a, 2), round(b, 2)], "antes": " ".join(w["w"] for w in dentro),
                         "ouviu": " ".join(w["w"] for w in ws2), "entrou": False})
@@ -376,9 +382,9 @@ def segunda_escuta(words, chunks, ouvir, janela=10.0, log=None):
         for ex in extras:
             if not ex or (len(ex) == 1 and len(norm(ex[0]["w"])) < 4):
                 continue     # 1 palavrinha a mais ("que", "e") é variação do Whisper, não recomeço
-            perto = [norm(x["w"]) for x in words
+            perto = [_falada(x["w"]) for x in words
                      if ex[0]["s"] - janela <= x["s"] <= ex[-1]["e"] + janela and norm(x["w"])]
-            if _cobertura([norm(w["w"]) for w in ex], perto) >= 0.8:
+            if _cobertura([_falada(w["w"]) for w in ex], perto) >= 0.8:
                 aceitos += ex
         if not aceitos:
             continue
