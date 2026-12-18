@@ -119,6 +119,8 @@ def rodar(video_id: str, jeito: int):
         return {"id": video_id, "titulo": v["titulo"], "jeito": jeito,
                 "erro_em": [round(ini + pausa_antes, 2), round(fim_frag + pausa_antes, 2)],
                 "palavras_perto": perto, "voz_perto": voz,
+                "escuta2_perto": [x for x in erro["tr"].get("escuta2") or [] if x["trecho"][1] >= t0 and x["trecho"][0] <= t1],
+                "base_tirou": [f"[{x['motivo']}] {x['texto']}" for x in base["removidos"]],
                 "erro_inserido": f"{' '.join(w['w'] for w in ws[k:k + L])} (pausa antes {pausa_antes}s, depois {pausa_depois}s)",
                 "frase": " ".join(w["w"] for w in ws[k:k + 10]),
                 "transcricao_viu_o_erro": viu,

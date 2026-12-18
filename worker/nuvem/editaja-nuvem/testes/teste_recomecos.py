@@ -313,6 +313,28 @@ outra = ed.segunda_escuta([dict(w) for w in principal], voz, ouviu_outra)
 confere("2ª escuta: escuta muito diferente da 1ª não troca nada",
         [(w["w"], w["s"]) for w in outra] == [(w["w"], w["s"]) for w in principal])
 
+# tentativa com a marca escrita de outro jeito (bateria 4, IMG 4954): "mas a Ryu" [pausa] "Mas a Rio acabou de colocar"
+f = _t([("antes,", 21.14, 21.42), ("mas", 21.50, 21.70), ("a", 21.70, 22.00), ("Ryu", 22.00, 22.24),
+        ("Mas", 22.79, 22.95), ("a", 22.95, 23.07), ("Rio", 23.07, 23.31), ("acabou", 23.31, 23.65), ("de", 23.65, 23.89),
+        ("colocar", 23.89, 24.29)])
+m, _ = ed.limpar_tentativas(f)
+r = " ".join(w["w"] for w, x in zip(f, m) if x)
+confere("recomeço com a marca escrita diferente ('mas a Ryu' / 'Mas a Rio acabou'): fica só o recomeço",
+        r == "antes, Mas a Rio acabou de colocar", r)
+f = _t([("tem", 1.0, 1.2), ("na", 1.2, 1.3), ("cor", 1.3, 1.5), ("preta,", 1.5, 1.9), ("tem", 2.4, 2.6),
+        ("na", 2.6, 2.7), ("cor", 2.7, 2.9), ("prata", 2.9, 3.3), ("e", 3.3, 3.4), ("dourada.", 3.4, 3.9)])
+m, _ = ed.limpar_tentativas(f)
+confere("lista com cores parecidas ('preta,' / 'prata') fica inteira", all(m))
+# palavra da borda: a 2ª escuta pega de novo um "Que" que já está fora do trecho (no mesmo tempo): não pode duplicar
+principal = _t([("toa.", 78.16, 78.40), ("Que", 79.95, 80.09), ("ele", 80.10, 80.24), ("vive", 80.24, 80.58),
+                ("esgotado,", 80.58, 81.16), ("inclusive", 81.20, 81.44)])
+voz = [[78.0, 78.45], [80.05, 81.5]]
+ouviu = lambda a, b: _t([("Que", 80.00, 80.10), ("ele", 80.10, 80.24), ("vive", 80.24, 80.58), ("esgotado,", 80.58, 81.16),
+                         ("inclusive", 81.20, 81.44)]) if a > 79 else []
+junto = ed.segunda_escuta([dict(w) for w in principal], voz, ouviu)
+confere("2ª escuta: palavra da borda que já está na transcrição não entra duplicada",
+        [w["w"] for w in junto] == [w["w"] for w in principal], [w["w"] for w in junto])
+
 # roteiro real inteiro (IMG 0008): a regra nova não pode tirar nada além do que já saía antes
 caso = json.loads((AQUI / "casos" / "img0008_transcricao.json").read_text(encoding="utf-8"))
 _, rem = ed.limpar_tentativas([dict(w) for w in caso["palavras"]], voz=caso.get("trechos_voz"))

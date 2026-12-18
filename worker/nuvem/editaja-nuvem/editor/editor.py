@@ -248,6 +248,11 @@ def transcribe(video, model=None, dicas=None):
     m = WhisperModel(model or WHISPER_MODELO, device="cpu", compute_type="int8",
                      download_root=WHISPER_PASTA if os.path.isdir(WHISPER_PASTA) else None,
                      cpu_threads=os.cpu_count() or 4)
+    try:   # mesma entrada = mesma transcrição: o "plano B" do Whisper (temperatura > 0) sorteia palavras; com a semente
+        import ctranslate2   # fixa, rodar o mesmo vídeo duas vezes dá o MESMO corte (a bateria mostrou cortes mudando)
+        ctranslate2.set_random_seed(1234)
+    except Exception:
+        pass
     words = []
     for s, e in _janelas(chunks):
         s0 = max(0.0, s - 0.15)
@@ -275,6 +280,11 @@ def transcribe(video, model=None, dicas=None):
         """Transcreve SÓ o trecho [a, b] (sem o resto da fala em volta)."""
         s0 = max(0.0, a - 0.1)
         trecho = audio[int(s0 * 16000): int((b + 0.15) * 16000)]
+        try:
+            import ctranslate2
+            ctranslate2.set_random_seed(1234)
+        except Exception:
+            pass
         segs2, _ = m.transcribe(trecho, language="pt", task="transcribe", beam_size=5, word_timestamps=True,
                                 condition_on_previous_text=False, initial_prompt=prompt, vad_filter=False,
                                 hotwords=", ".join(dicas) if dicas else None, temperature=[0.0, 0.2])
@@ -288,7 +298,8 @@ def transcribe(video, model=None, dicas=None):
                     out.append({"s": round(float(s0 + w.start), 3), "e": round(float(s0 + w.end), 3), "w": txt,
                                 "p": round(float(w.probability), 3)})
         return out
-    words = segunda_escuta(words, chunks, ouvir)
+    log_escuta = []
+    words = segunda_escuta(words, chunks, ouvir, log=log_escuta)
     # nome do produto com a grafia certa (palavra a palavra, ex.: "serum" -> "Sérum")
     for d in dicas:
         if len(d.split()) == 1 and len(d) >= 4:
@@ -298,6 +309,7 @@ def transcribe(video, model=None, dicas=None):
                     w["w"] = d + w["w"][len(core):]
     frases = frases_das_palavras(words)
     json.dump({"frases": frases, "palavras": words, "trechos_voz": [[round(a, 3), round(b, 3)] for a, b in chunks],
+               "escuta2": log_escuta,
                "modelo": f"faster-whisper {model or WHISPER_MODELO}", "versao": 3},
               open(tr_path, "w"), ensure_ascii=False, indent=1)
     print(f"{len(frases)} frases, {len(words)} palavras -> {tr_path}")
@@ -311,7 +323,7 @@ def _esticada(w):
     return dur > 1.5 * esperado and dur - esperado > 0.2
 
 
-def segunda_escuta(words, chunks, ouvir, janela=10.0):
+def segunda_escuta(words, chunks, ouvir, janela=10.0, log=None):
     """O Whisper "limpa" repetição: quando a pessoa fala "isso porque... isso porque a lente", ele muitas vezes
     escreve "isso porque" UMA vez só (achado na bateria de áudio de 18/12: em 24 de 40 erros inseridos com a voz real
     da Natana o pedaço repetido não aparecia na transcrição, e aí nenhuma regra de corte consegue tirá-lo).
@@ -340,8 +352,17 @@ def segunda_escuta(words, chunks, ouvir, janela=10.0):
         except Exception as e:     # a 2ª escuta é um reforço: se falhar, fica a transcrição normal
             print("2ª escuta falhou:", e)
             continue
+        fora = [w for w in words if not (a - 0.05 <= (w["s"] + w["e"]) / 2 <= b + 0.05)]
+
+        def _repetida(w):    # palavra que a 2ª escuta pegou da borda e que já está fora do trecho, no mesmo tempo
+            return any(norm(x["w"]) == norm(w["w"]) and min(x["e"], w["e"]) - max(x["s"], w["s"])
+                       > 0.3 * min(x["e"] - x["s"], w["e"] - w["s"]) for x in fora)
+        ws2 = [w for w in ws2 if norm(w["w"]) and a - 0.05 <= (w["s"] + w["e"]) / 2 <= b + 0.05 and not _repetida(w)]
         t1 = [norm(w["w"]) for w in dentro]
         t2 = [norm(w["w"]) for w in ws2]
+        if log is not None:     # registro para conferir depois (fica no json da transcrição)
+            log.append({"trecho": [round(a, 2), round(b, 2)], "antes": " ".join(w["w"] for w in dentro),
+                        "ouviu": " ".join(w["w"] for w in ws2), "entrou": False})
         sm = difflib.SequenceMatcher(None, t1, t2, autojunk=False)
         extras, manter = [], []
         for op, i1, i2, j1, j2 in sm.get_opcodes():
@@ -353,8 +374,8 @@ def segunda_escuta(words, chunks, ouvir, janela=10.0):
             extras = [[w for w in ws2 if norm(w["w"])]]
         aceitos = []
         for ex in extras:
-            if not ex:
-                continue
+            if not ex or (len(ex) == 1 and len(norm(ex[0]["w"])) < 4):
+                continue     # 1 palavrinha a mais ("que", "e") é variação do Whisper, não recomeço
             perto = [norm(x["w"]) for x in words
                      if ex[0]["s"] - janela <= x["s"] <= ex[-1]["e"] + janela and norm(x["w"])]
             if _cobertura([norm(w["w"]) for w in ex], perto) >= 0.8:
@@ -366,6 +387,8 @@ def segunda_escuta(words, chunks, ouvir, janela=10.0):
             continue                          # 2ª escuta muito diferente da 1ª: não confia
         for w in aceitos:
             w["escuta2"] = True
+        if log is not None:
+            log[-1]["entrou"] = True
         ids = {id(w) for w in dentro}
         words = sorted([w for w in words if id(w) not in ids] + [w for w in ws2 if norm(w["w"])] + manter,
                        key=lambda w: w["s"])
@@ -952,6 +975,11 @@ def _so_troca_o_fim(ta, tb, nb=None):
     return n >= 2 and len(tb) >= n and ta[:-1] == tb[:n - 1] and _junto(ta[-1:]) != _junto(tb[n - 1:n])
 
 
+def _som(t):
+    """Como a palavra soa, para comparar grafias que o Whisper troca em nome de marca ("Ryu" / "Rio")."""
+    t = t.replace("ph", "f").replace("y", "i").replace("w", "u").replace("k", "c").replace("ss", "s")
+    return re.sub(r"o$", "u", re.sub(r"e$", "i", t))
+
 def _fim_recomecado(ua, ub, toks, words):
     """Quantas palavras do FIM do pedaço ua a pessoa repetiu no COMEÇO do pedaço ub (0 = nenhuma). Pega também a
     última palavra cortada no meio ("isso porque e-" / "isso porque ele")."""
@@ -969,6 +997,15 @@ def _fim_recomecado(ua, ub, toks, words):
             ini = _junto(cauda[:-1])
             if any(_junto(tb[:m]) == ini and len(tb) > m for m in range(max(1, k - 3), min(len(tb), k + 1) + 1)):
                 return k
+        # última palavra que a transcrição escreveu de outro jeito na tentativa ("mas a Ryu" / "Mas a Rio acabou"):
+        # parecida (mesma 1ª letra, ≥ 60% igual), sem pontuação depois dela, e o recomeço continua
+        if k >= 3 and len(cauda[-1]) >= 3 and not re.search(r"[,.;:!?]$", ultima["w"].rstrip()):
+            ini = _junto(cauda[:-1])
+            for m in range(max(1, k - 2), min(len(tb), k + 1) + 1):
+                if len(tb) > m and _junto(tb[:m - 1]) == ini and tb[m - 1] != cauda[-1] and len(tb[m - 1]) >= 3 \
+                        and tb[m - 1][0] == cauda[-1][0] \
+                        and difflib.SequenceMatcher(None, _som(tb[m - 1]), _som(cauda[-1])).ratio() >= 0.6:
+                    return k
         if k >= 2 and (len(cauda[-1]) >= 2 or hifen):
             cortada = hifen or ultima["w"].rstrip().endswith(("...", "…")) or ultima.get("p", 1.0) < 0.5
             inicio = _junto(cauda[:-1])
