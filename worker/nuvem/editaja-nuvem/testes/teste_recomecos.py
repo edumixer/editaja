@@ -207,6 +207,24 @@ for _ in range(400):
 confere(f"400 roteiros sem erro: nenhuma fala boa cortada ({400 - len(cortou)} de 400 inteiros)", not cortou,
         "\n           ".join(cortou[:5]))
 
+# TODOS OS VÍDEOS REAIS DELA (transcrição original, com os erros que ela cometeu de verdade): o editor tira
+# EXATAMENTE estas tentativas, nem mais nem menos (conferido uma a uma em 18/12)
+ESPERADO = {
+    "38fd5ece_transcricao.json": [],
+    "img0008_transcricao.json": ["O que eu gosto é ele com...", "então..."],
+    "img0148_transcricao.json": ["Esse aqui é um dos formatos mais vendidos,", "traz", "isso porque o...", "logo pode esgotar,"],
+    "img4553_transcricao.json": [],
+    "img4731_transcricao.json": ["É um óculos..."],
+    "img4939_transcricao.json": ["Aproveita porque..."],
+    "img4954_transcricao.json": ["aqui,", "Vem com essa aqui.",
+                                 "é aquele óculos elegante. \"Prauma mulher maestraciona, não é tracionar\"."],
+}
+for nome, esperado in ESPERADO.items():
+    tr = json.loads((AQUI / "casos" / nome).read_text(encoding="utf-8"))
+    _, rem = ed.limpar_tentativas([dict(w) for w in tr["palavras"]], voz=tr.get("trechos_voz"))
+    tirou = [r["texto"] for r in rem]
+    confere(f"vídeo real {nome.split('_')[0]}: tira só os erros dela ({len(esperado)})", tirou == esperado, tirou)
+
 # ERROS INSERIDOS NA FALA REAL DELA: em cada começo de frase das transcrições reais (palavras e tempos de verdade),
 # copia de 2 a 4 palavras e cola antes, como quem erra e recomeça (com "...", com vírgula ou sem nada; pausa de
 # 0,4 s a 2 s). O resultado tem que ser EXATAMENTE a fala sem o erro, igual à edição do vídeo sem erro.

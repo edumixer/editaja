@@ -739,7 +739,7 @@ def limpar_tentativas(words, janela=25.0, voz=None):
         # mas os pedaços são quebrados em pausas de 0,3 s: no meio de qualquer frase longa o pedaço fica sem ponto, e
         # quando a fala seguinte repetia o nome do produto ("Saint-Germain", "relógio") o pedaço era apagado como
         # "tentativa". Era isso que cortava palavras no fim das falas (relato de 08/12, ~0:20 do vídeo).
-        pendurada = toks[ua[-1]] in PENDURADAS
+        pendurada = toks[ua[-1]] in PENDURADAS and not ultima.lower().startswith("é")   # "é" verbo != "e"
         ps = [words[i].get("p", 1.0) for i in ua[-2:]]
         enchimento = (any(toks[i] in ENCHIMENTO for i in ua[-3:])
                       or any(toks[i] in ENCHIMENTO for u in un[a + 1:b] for i in u))
@@ -751,7 +751,10 @@ def limpar_tentativas(words, janela=25.0, voz=None):
         if completa and not enchimento:
             continue          # frase inteira e sem "blá blá": pode ser gancho/CTA alternativo, não é tentativa
         # a fala seguinte precisa RECOMEÇAR a ideia (vir depois de uma parada de verdade), não só continuar a frase
-        if gap < 0.45 and not (enchimento or ruido):
+        # a parada é medida até a PRÓXIMA PALAVRA FALADA (mesmo que ela já tenha saído como tentativa): em
+        # "que é, inclusive, com... inclusive, com proteção" ela não parou depois do "é" (IMG 4954)
+        parada = min(gap, words[ua[-1] + 1]["s"] - words[ua[-1]]["e"]) if ua[-1] + 1 < n else gap
+        if parada < 0.45 and not (enchimento or ruido):
             continue
         if (comum >= 2 and ov >= 0.5 and (sinal or pendurada)) or (comum >= 1 and ov >= 0.3 and sinal and len(ta) <= 10):
             fim = ub[0]       # sai a tentativa e o "blá blá" entre ela e o recomeço
