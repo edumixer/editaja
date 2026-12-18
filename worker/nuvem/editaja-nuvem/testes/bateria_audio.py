@@ -128,7 +128,7 @@ def salvar(nome: str, dado: dict):
 
 
 @app.local_entrypoint()
-def main(ids: str):
+def main(ids: str, nome: str = "bateria-audio"):
     lista = [x for x in ids.split(",") if x]
     tarefas = [(i, j) for i in lista for j in [-1] + list(range(len(JEITOS)))]
     res = [r for r in rodar.starmap(tarefas, return_exceptions=True) if isinstance(r, dict)]
@@ -150,5 +150,5 @@ def main(ids: str):
             print(f"        diferenças no áudio final: a menos {r['a_menos_no_final']} / a mais {r['a_mais_no_final']}")
         if r["sem_folga"]:
             print(f"        palavras sem folga no fim: {r['sem_folga']}")
-    salvar.remote("bateria-audio", {"resultados": res})
-    print(f"\nBATERIA: {ok} passaram, {falhou} falharam (de {ok + falhou}); guardado em _tmp_diag (bateria-audio)")
+    salvar.remote(nome, {"resultados": res})
+    print(f"\nBATERIA: {ok} passaram, {falhou} falharam (de {ok + falhou}); guardado em _tmp_diag ({nome})")
