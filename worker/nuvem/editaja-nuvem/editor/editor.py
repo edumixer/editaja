@@ -270,6 +270,25 @@ def transcribe(video, model=None, dicas=None):
                 words.append({"s": round(float(s0 + w.start), 3), "e": round(float(s0 + w.end), 3), "w": txt,
                               "p": round(float(w.probability), 3)})
     words = _ajustar_ao_audio(words, chunks)
+
+    def ouvir(a, b):
+        """Transcreve SÓ o trecho [a, b] (sem o resto da fala em volta)."""
+        s0 = max(0.0, a - 0.1)
+        trecho = audio[int(s0 * 16000): int((b + 0.15) * 16000)]
+        segs2, _ = m.transcribe(trecho, language="pt", task="transcribe", beam_size=5, word_timestamps=True,
+                                condition_on_previous_text=False, initial_prompt=prompt, vad_filter=False,
+                                hotwords=", ".join(dicas) if dicas else None, temperature=[0.0, 0.2])
+        out = []
+        for sg in segs2:
+            if ALUCINACOES.search(sg.text or "") or (sg.no_speech_prob > 0.6 and sg.avg_logprob < -0.8):
+                continue
+            for w in sg.words or []:
+                txt = w.word.strip()
+                if txt and not re.fullmatch(r"[\[\(].*[\]\)]", txt) and w.probability >= 0.3:
+                    out.append({"s": round(float(s0 + w.start), 3), "e": round(float(s0 + w.end), 3), "w": txt,
+                                "p": round(float(w.probability), 3)})
+        return out
+    words = segunda_escuta(words, chunks, ouvir)
     # nome do produto com a grafia certa (palavra a palavra, ex.: "serum" -> "Sérum")
     for d in dicas:
         if len(d.split()) == 1 and len(d) >= 4:
@@ -282,6 +301,49 @@ def transcribe(video, model=None, dicas=None):
                "modelo": f"faster-whisper {model or WHISPER_MODELO}", "versao": 3},
               open(tr_path, "w"), ensure_ascii=False, indent=1)
     print(f"{len(frases)} frases, {len(words)} palavras -> {tr_path}")
+
+def segunda_escuta(words, chunks, ouvir, janela=10.0):
+    """O Whisper "limpa" repetição: quando a pessoa fala "isso porque... isso porque a lente", ele muitas vezes
+    escreve "isso porque" UMA vez só (achado na bateria de áudio de 18/12: em 24 de 40 erros inseridos com a voz real
+    da Natana o pedaço repetido não aparecia na transcrição, e aí nenhuma regra de corte consegue tirá-lo).
+    Aqui, todo trecho com voz que ficou com muito tempo SEM palavra é transcrito de novo SOZINHO (sem a frase do
+    lado, ele não tem o que "juntar"). Palavras que aparecem nessa 2ª escuta, caem no tempo vazio e repetem a fala
+    de perto (até 10 s antes ou depois) entram na transcrição: são a tentativa que tinha sumido, e as regras de
+    "fica só a última" tiram ela. Palavra que não repete nada por perto não entra (evita invenção do Whisper)."""
+    novos = []
+    for a, b in chunks:
+        if b - a < 0.3:
+            continue
+        dentro = [w for w in words if w["e"] > a and w["s"] < b]
+        coberto = sum(max(0.0, min(b, w["e"]) - max(a, w["s"])) for w in dentro)
+        if (b - a) - coberto < 0.35:
+            continue
+        try:
+            ws2 = ouvir(a, b)
+        except Exception as e:     # a 2ª escuta é um reforço: se falhar, fica a transcrição normal
+            print("2ª escuta falhou:", e)
+            continue
+        t1 = [norm(w["w"]) for w in dentro]
+        t2 = [norm(w["w"]) for w in ws2]
+        sm = difflib.SequenceMatcher(None, t1, t2, autojunk=False)
+        for op, i1, i2, j1, j2 in sm.get_opcodes():
+            if op not in ("insert", "replace") or (op == "replace" and j2 - j1 <= i2 - i1):
+                continue
+            extra = [w for w in ws2[j1:j2] if norm(w["w"])
+                     and not any(x["s"] - 0.05 <= (w["s"] + w["e"]) / 2 <= x["e"] + 0.05 for x in words + novos)]
+            if not extra:
+                continue
+            perto = [norm(x["w"]) for x in words
+                     if extra[0]["s"] - janela <= x["s"] <= extra[-1]["e"] + janela and norm(x["w"])]
+            if _cobertura([norm(w["w"]) for w in extra], perto) >= 0.8:
+                for w in extra:
+                    w["escuta2"] = True
+                novos += extra
+    if novos:
+        print(f"2ª escuta: {len(novos)} palavras que a transcrição tinha juntado:",
+              " ".join(w["w"] for w in novos))
+    return sorted(words + novos, key=lambda w: w["s"])
+
 
 def _ajustar_ao_audio(words, chunks, max_dur=1.0):
     """O Whisper às vezes 'estica' uma palavra por cima de um silêncio ou de uma tentativa abandonada

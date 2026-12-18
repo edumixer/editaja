@@ -239,6 +239,29 @@ for arq in sorted((AQUI / "casos").glob("*_transcricao.json")):
 confere(f"erros inseridos na fala real dela: {certos} de {tot} corrigidos", certos == tot,
         "\n           ".join(erros_reais[:8]))
 
+# 2ª ESCUTA: a transcrição juntou o "isso porque... isso porque" num só. O trecho de voz que ficou sem palavra é
+# ouvido de novo sozinho; o que repete a fala de perto entra, e a regra de recomeço tira.
+def _w(txt, t0, passo=0.3):
+    return [{"w": x, "s": round(t0 + k * passo, 3), "e": round(t0 + k * passo + 0.25, 3), "p": 0.95}
+            for k, x in enumerate(txt.split())]
+
+principal = _w("A lente é clara,", 0.5) + _w("isso porque ele tem proteção UV.", 3.0)   # sem o 1º "isso porque"
+voz = [[0.5, 2.6], [3.0, 4.8]]                       # mas tem voz até 2,6 s: o "isso porque..." está lá
+ouviu = lambda a, b: _w("A lente é clara, isso porque...", 0.5) if a < 1 else _w("isso porque ele tem proteção UV.", 3.0)
+junto = ed.segunda_escuta([dict(w) for w in principal], voz, ouviu)
+confere("2ª escuta: acha o 'isso porque...' que a transcrição tinha juntado",
+        [w["w"] for w in junto if w.get("escuta2")] == ["isso", "porque..."])
+m, _ = ed.limpar_tentativas(junto)
+r = " ".join(w["w"] for w, x in zip(junto, m) if x)
+confere("2ª escuta + regra de recomeço: fica 'A lente é clara, isso porque ele tem proteção UV.'",
+        r == "A lente é clara, isso porque ele tem proteção UV.", r)
+ouviu_inventou = lambda a, b: _w("A lente é clara, obrigado pessoal", 0.5) if a < 1 else []
+junto = ed.segunda_escuta([dict(w) for w in principal], voz, ouviu_inventou)
+confere("2ª escuta: palavra que não repete nada por perto (invenção) NÃO entra", not any(w.get("escuta2") for w in junto))
+sem_buraco = ed.segunda_escuta([dict(w) for w in principal], [[0.5, 1.6], [3.0, 4.8]], lambda a, b: 1 / 0)
+confere("2ª escuta: trecho sem tempo vazio nem é ouvido de novo (e erro na 2ª escuta não quebra nada)",
+        len(sem_buraco) == len(principal))
+
 # roteiro real inteiro (IMG 0008): a regra nova não pode tirar nada além do que já saía antes
 caso = json.loads((AQUI / "casos" / "img0008_transcricao.json").read_text(encoding="utf-8"))
 _, rem = ed.limpar_tentativas([dict(w) for w in caso["palavras"]], voz=caso.get("trechos_voz"))

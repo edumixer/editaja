@@ -1325,11 +1325,11 @@ def _dicas_transcricao(db, v):
 
 
 def _transcrever(db, v, bruto, editor, completa=False):
-    """Transcreve uma vez só: guarda brutos/<dono>/<id>/transcricao-v3.json e reaproveita (prévia de ganchos e edição).
+    """Transcreve uma vez só: guarda brutos/<dono>/<id>/transcricao-v4.json e reaproveita (prévia de ganchos e edição).
     Devolve as frases LIMPAS (sem as tentativas erradas), as mesmas que o plano de cortes usa.
     completa=True devolve (frases_limpas, palavras_mantidas, transcricao_inteira)."""
     tr_path = editor.paths(bruto)[0]
-    cache = str(pathlib.PurePosixPath(v["bruto_path"].removeprefix("r2:")).parent / "transcricao-v3.json")   # fica no Supabase (pequeno)
+    cache = str(pathlib.PurePosixPath(v["bruto_path"].removeprefix("r2:")).parent / "transcricao-v4.json")   # fica no Supabase (pequeno). v4 = com a 2ª escuta (18/12)
     try:
         with open(tr_path, "wb") as f:
             f.write(db.storage.from_("brutos").download(cache))
