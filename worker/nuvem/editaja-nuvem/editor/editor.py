@@ -370,11 +370,9 @@ def segunda_escuta(words, chunks, ouvir, janela=10.0, log=None):
             log.append({"trecho": [round(a, 2), round(b, 2)], "antes": " ".join(w["w"] for w in dentro),
                         "ouviu": " ".join(w["w"] for w in ws2), "entrou": False})
         sm = difflib.SequenceMatcher(None, t1, t2, autojunk=False)
-        extras, manter = [], []
+        extras = []
         for op, i1, i2, j1, j2 in sm.get_opcodes():
-            if op == "delete":
-                manter += dentro[i1:i2]       # palavra que a 2ª escuta não ouviu continua
-            elif op == "insert" or (op == "replace" and j2 - j1 > i2 - i1):
+            if op == "insert" or (op == "replace" and j2 - j1 > i2 - i1):
                 extras.append([w for w in ws2[j1:j2] if norm(w["w"])])
         if not dentro:
             extras = [[w for w in ws2 if norm(w["w"])]]
@@ -389,15 +387,29 @@ def segunda_escuta(words, chunks, ouvir, janela=10.0, log=None):
         if not aceitos:
             continue
         cobertura_igual = sum(i2 - i1 for op, i1, i2, j1, j2 in sm.get_opcodes() if op == "equal")
-        if dentro and cobertura_igual < 0.6 * len(dentro):
+        if dentro and cobertura_igual < 0.5 * len(dentro):
             continue                          # 2ª escuta muito diferente da 1ª: não confia
         for w in aceitos:
             w["escuta2"] = True
         if log is not None:
             log[-1]["entrou"] = True
+        # o trecho fica: palavras iguais e o recomeço achado com o tempo da 2ª escuta; o resto, como a 1ª escreveu
+        # ("Calorias, o seu peso." da 2ª escuta: entra "Calorias, o", mas "pacing" continua "pacing")
+        aceitos_ids = {id(w) for w in aceitos}
+        novo = []
+        for op, i1, i2, j1, j2 in sm.get_opcodes():
+            if op == "equal":
+                novo += ws2[j1:j2]
+            elif op == "delete":
+                novo += dentro[i1:i2]
+            elif op == "insert":
+                novo += [w for w in ws2[j1:j2] if id(w) in aceitos_ids]
+            elif any(id(w) in aceitos_ids for w in ws2[j1:j2]):
+                novo += ws2[j1:j2]
+            else:
+                novo += dentro[i1:i2]
         ids = {id(w) for w in dentro}
-        words = sorted([w for w in words if id(w) not in ids] + [w for w in ws2 if norm(w["w"])] + manter,
-                       key=lambda w: w["s"])
+        words = sorted([w for w in words if id(w) not in ids] + novo, key=lambda w: w["s"])
         novos_total += aceitos
     if novos_total:
         print(f"2ª escuta: {len(novos_total)} palavras que a transcrição tinha juntado:",

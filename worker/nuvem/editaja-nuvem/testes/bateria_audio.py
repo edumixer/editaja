@@ -25,7 +25,7 @@ app = modal.App("editaja-bateria-audio", image=M.image.add_local_file(
     str(pathlib.Path(__file__).resolve().parent.parent / "modal_app.py"), "/root/modal_app.py"))
 
 # (palavras repetidas, pausa ANTES do erro, pausa DEPOIS do erro)
-JEITOS = [(2, 0.0, 0.5), (3, 0.0, 1.2), (2, 0.8, 0.8), (4, 0.0, 2.0), (3, 0.6, 0.4)]
+JEITOS = [(2, 0.0, 0.5), (3, 0.0, 1.2), (2, 0.8, 0.8), (4, 0.0, 2.0), (3, 0.6, 0.4), (5, 0.0, 1.0), (2, 0.3, 1.5), (3, 0.0, 0.35)]
 
 
 def _editar(editor, video, pasta):

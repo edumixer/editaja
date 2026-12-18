@@ -351,6 +351,19 @@ r = " ".join(w["w"] for w, x in zip(junto, m) if x)
 confere("2ª escuta com 'está' no lugar de 'tá': acha o recomeço 'E o preço' e fica só ele",
         r.startswith("Black Friday E o preço está tão bom") and r.count("preço") == 1, r)
 
+# 2ª escuta que acha o recomeço mas escreve outra palavra errado (bateria 6, 38fd): "calorias, o" [pausa]
+# "seu pacing." ouvido como "Calorias, o seu peso." -> entra "Calorias, o", e "pacing" continua "pacing"
+principal = _t([("como", 37.17, 37.27), ("distância", 37.27, 37.57), ("percorrida,", 37.57, 38.03), ("calorias,", 38.91, 39.35), ("o", 39.40, 39.45), ("seu", 40.37, 40.93),
+                ("pacing.", 40.93, 41.23), ("E", 41.51, 41.63), ("faz", 41.63, 41.77)])
+voz = [[37.0, 38.064], [38.966, 39.467], [40.367, 41.179], [41.5, 42.0]]
+ouviu = lambda a, b: (_t([("Calorias,", 40.37, 40.70), ("o", 40.70, 40.76), ("seu", 40.76, 40.93), ("peso.", 40.93, 41.18)])
+                      if 40 < a < 41 else [dict(w) for w in principal if a - 0.05 <= (w["s"] + w["e"]) / 2 <= b + 0.05])
+junto = ed.segunda_escuta([dict(w) for w in principal], voz, ouviu)
+m, _ = ed.limpar_tentativas(junto)
+r = " ".join(w["w"] for w, x in zip(junto, m) if x)
+confere("2ª escuta acha 'Calorias, o' e não troca 'pacing' por 'peso'",
+        r == "como distância percorrida, Calorias, o seu pacing. E faz", r)
+
 # roteiro real inteiro (IMG 0008): a regra nova não pode tirar nada além do que já saía antes
 caso = json.loads((AQUI / "casos" / "img0008_transcricao.json").read_text(encoding="utf-8"))
 _, rem = ed.limpar_tentativas([dict(w) for w in caso["palavras"]], voz=caso.get("trechos_voz"))
