@@ -323,6 +323,14 @@ def _esticada(w):
     return dur > 1.5 * esperado and dur - esperado > 0.2
 
 
+def _parecida(a, b):
+    """Mesma palavra, ou escrita diferente pela transcrição ("deixa"/"deixe", "Ryu"/"Rio")."""
+    if a == b or _ESCRITA.get(a, a) == _ESCRITA.get(b, b):
+        return True
+    return len(a) >= 3 and len(b) >= 3 and a[0] == b[0] and \
+        difflib.SequenceMatcher(None, _som(a), _som(b)).ratio() >= 0.75
+
+
 def _falada(w):
     """Palavra normalizada com a forma escrita aberta ("tá" -> "esta", "pra" -> "para")."""
     t = norm(w)
@@ -382,7 +390,8 @@ def segunda_escuta(words, chunks, ouvir, janela=10.0, log=None):
                 continue     # 1 palavrinha a mais ("que", "e") é variação do Whisper, não recomeço
             perto = [_falada(x["w"]) for x in words
                      if ex[0]["s"] - janela <= x["s"] <= ex[-1]["e"] + janela and norm(x["w"])]
-            if _cobertura([_falada(w["w"]) for w in ex], perto) >= 0.8:
+            te = [_falada(w["w"]) for w in ex]
+            if _cobertura(te, perto) >= 0.8 or (len(te) >= 3 and sum(any(_parecida(t, u) for u in perto) for t in te) == len(te)):
                 aceitos += ex
         if not aceitos:
             continue
@@ -692,7 +701,12 @@ def limpar_tentativas(words, janela=25.0, voz=None):
             # que começou depois de vírgula, com 3+ palavras e a 2ª vez continua. "Comprei um para mim. Para mim
             # ficou perfeito" e "Essa é a cor marrom. A cor marrom é..." são frases de verdade e ficam.
             antes_cauda = words[ua[-k] - 1]["w"].rstrip() if ua[-k] > 0 else "."
-            if not (k >= 3 and antes_cauda.endswith((",", ";")) and len(ub_ext) > k):
+            # ou: 4+ palavras repetidas IGUAIS, grudadas no fim de outra frase ("mais aberto e olha que legal."
+            # [2 s] "E olha que legal, ele combina..."), com pausa e a 2ª vez continuando
+            igual = _junto([toks[i] for i in ua[-k:]]) == _junto([toks[i] for i in ub_ext[:k]])
+            grudada = ua[-k] > 0 and manter[ua[-k] - 1] and not re.search(r"[.?!]$", antes_cauda)
+            if not ((k >= 3 and antes_cauda.endswith((",", ";")) and len(ub_ext) > k)
+                    or (k >= 4 and igual and grudada and gap >= 0.5 and len(ub_ext) > k)):
                 continue
         if any(re.search(r"[.?!]$", words[i]["w"]) and not words[i]["w"].endswith(("...", "…")) for i in ua[-k:-1]):
             continue      # a parte repetida atravessa um fim de frase: são frases diferentes
@@ -706,6 +720,37 @@ def limpar_tentativas(words, janela=25.0, voz=None):
         tirar(ua[-k], ua[-1] + 1, "recomeço do fim da fala")
     # o que já saiu não conta mais nas regras seguintes (o pedaço "A lente é clara, isso porque..." vira só
     # "A lente é clara," e não é mais confundido com uma tentativa da frase seguinte)
+    # 1h) RECOMEÇO ACHADO NA 2ª ESCUTA (bateria de áudio 7): a 2ª escuta só põe palavras que repetem a fala de perto,
+    #     então o pedaço logo antes, que começa com a mesma palavra ("Então eu" [pausa] "Então vou tentar", "mais
+    #     largo e mais" / "Mais largo e ele"), é a tentativa. Sai o pedaço (até 5 palavras, sem fim de frase).
+    i = 0
+    while i < n:
+        if not (words[i].get("escuta2") and manter[i] and toks[i]) or (i > 0 and words[i - 1].get("escuta2")):
+            i += 1
+            continue
+        run = [x for x in range(i, n) if words[x].get("escuta2") and toks[x]]
+        run = run[:next((r for r in range(1, len(run)) if run[r] != run[r - 1] + 1), len(run))]
+        antes = []
+        for x in range(i - 1, -1, -1):
+            if not toks[x] or not manter[x]:
+                continue
+            if re.search(r"[.?!]$", words[x]["w"]) and not words[x]["w"].endswith(("...", "…")):
+                break
+            antes.insert(0, x)
+            if len(antes) >= 5:
+                break
+        for c, j in enumerate(antes):
+            bloco = antes[c:]
+            ant = words[j - 1]["w"].rstrip() if j > 0 else "."
+            comeca = j == 0 or re.search(r"[.,;:?!…]$", ant) or words[j]["s"] - words[j - 1]["e"] >= 0.15
+            tb = [toks[x] for x in bloco]
+            rt = [toks[x] for x in run]
+            cobre = sum(any(_parecida(t, u) for u in tb) for t in rt) / len(rt)
+            if (_parecida(toks[j], toks[i]) and comeca and cobre >= 0.6 and not set(tb) & COMPARACAO
+                    and not set(tb) <= PALAVRAS_PROTEGIDAS):
+                tirar(bloco[0], i, "recomeço achado na 2ª escuta")
+                break
+        i = run[-1] + 1
     un = [u for u in ([i for i in u if manter[i]] for u in un) if u]
     # 1) recomeços entre pedaços
     for a, ua in enumerate(un):

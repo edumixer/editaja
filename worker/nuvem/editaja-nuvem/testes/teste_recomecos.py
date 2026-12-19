@@ -364,6 +364,62 @@ r = " ".join(w["w"] for w, x in zip(junto, m) if x)
 confere("2ª escuta acha 'Calorias, o' e não troca 'pacing' por 'peso'",
         r == "como distância percorrida, Calorias, o seu pacing. E faz", r)
 
+# BATERIA 7 (64 erros com a voz dela): casos que falharam, com os tempos reais da transcrição
+def _limpo(lista, voz=None, ouviu=None):
+    ws = _t(lista)
+    if ouviu:
+        ws = ed.segunda_escuta(ws, voz, ouviu)
+    m, _ = ed.limpar_tentativas(ws)
+    return " ".join(w["w"] for w, x in zip(ws, m) if x)
+
+def _e2(lista):
+    return [dict(w, escuta2=True) if e else w for w, e in zip(_t([x[:3] for x in lista]), [len(x) > 3 for x in lista])]
+
+r = _limpo([("marcado.", 17.94, 18.44), ("é", 18.70, 18.84), ("um", 18.84, 18.93), ("olhar", 18.93, 19.11), ("mais", 19.11, 19.34),
+            ("aparente,", 19.34, 19.93), ("mais", 20.00, 20.14), ("aberto", 20.14, 20.68), ("e", 20.68, 21.14),
+            ("olha", 21.14, 21.30), ("que", 21.30, 21.41), ("legal.", 21.41, 21.66), ("E", 23.74, 23.94), ("olha", 23.94, 24.10),
+            ("que", 24.10, 24.22), ("legal,", 24.22, 24.48), ("ele", 24.68, 24.78), ("combina", 24.78, 25.20)])
+confere("bateria 7: 'mais aberto e olha que legal.' [2 s] 'E olha que legal, ele combina' -> fica só a 2ª",
+        r == "marcado. é um olhar mais aparente, mais aberto E olha que legal, ele combina", r)
+
+def _sem_e2(ws):
+    m, _ = ed.limpar_tentativas(ws)
+    return " ".join(w["w"] for w, x in zip(ws, m) if x)
+
+r = _sem_e2(_e2([("esgotado.", 37.46, 38.04), ("Então", 38.62, 38.74), ("eu", 38.74, 38.92), ("Então", 40.44, 40.66, 1),
+                 ("vou", 40.66, 40.80), ("tentar", 40.80, 41.02), ("deixar", 41.02, 41.32), ("em", 41.32, 41.48), ("cima", 41.48, 41.64)]))
+confere("bateria 7: 'Então eu' [1,5 s] 'Então vou tentar' (2ª escuta) -> sai 'Então eu'",
+        r == "esgotado. Então vou tentar deixar em cima", r)
+r = _sem_e2(_e2([("calorias,", 38.13, 38.53), ("o", 38.63, 38.65), ("seu", 38.65, 38.73), ("pacing,", 38.73, 39.03), ("e", 39.93, 40.01), ("faz", 40.01, 40.15), ("toda", 40.15, 40.31), ("a", 40.31, 41.29),
+                 ("E", 40.78, 40.94, 1), ("faz", 40.94, 41.06, 1), ("toda", 41.06, 41.22, 1), ("gestão", 41.32, 41.60),
+                 ("de", 41.60, 41.76), ("saúde", 41.76, 42.04)]))
+confere("bateria 7: 'e faz toda a' + 'E faz toda gestão' (2ª escuta, sem pausa entre) -> sai a 1ª",
+        r == "calorias, o seu pacing, E faz toda gestão de saúde", r)
+r = _sem_e2(_e2([("rosto", 49.75, 49.89), ("mais", 49.89, 50.09), ("quadrado,", 50.09, 50.61), ("mais", 50.71, 51.43),
+                 ("largo", 51.43, 51.83), ("e", 51.83, 52.15), ("mais", 52.15, 52.43), ("Mais", 52.49, 52.85, 1),
+                 ("Largo", 52.85, 53.19), ("e", 53.15, 53.49), ("ele", 53.49, 53.61), ("conseguiu", 53.61, 54.17)]))
+confere("bateria 7: 'mais largo e mais' + 'Mais Largo e ele conseguiu' -> sai a 1ª",
+        r == "rosto mais quadrado, Mais Largo e ele conseguiu", r)
+r = _sem_e2(_e2([("voando.", 10.72, 11.54), ("Então", 12.14, 12.58), ("não", 12.58, 12.78), ("deixa", 12.78, 13.04),
+                 ("Então", 13.66, 13.80, 1), ("não", 13.80, 13.95, 1), ("deixe", 13.95, 14.10, 1), ("para", 14.10, 14.32),
+                 ("depois,", 14.32, 14.56), ("porque", 14.72, 14.86), ("a", 14.86, 14.98),
+                 ("campanha", 14.98, 15.34)]))
+confere("bateria 7: 'Então não deixa' [0,6 s] 'Então não deixe para depois' -> sai a 1ª",
+        r == "voando. Então não deixe para depois, porque a campanha", r)
+# a 2ª escuta aceita "deixe" no lugar de "deixa" como a mesma fala
+principal = _t([("voando.", 10.72, 11.54), ("Então", 12.14, 12.58), ("não", 12.58, 12.78), ("deixa", 12.78, 13.04),
+                ("pra", 13.66, 14.32), ("depois,", 14.32, 14.56), ("porque", 14.72, 14.86), ("a", 14.86, 14.98)])
+voz = [[10.0, 11.6], [12.507, 13.04], [13.661, 15.0]]
+ouviu = lambda a, b: (_t([("Então", 13.66, 13.80), ("não", 13.80, 13.95), ("deixe", 13.95, 14.10), ("para", 14.10, 14.32),
+                          ("depois,", 14.32, 14.56), ("porque", 14.72, 14.86), ("a", 14.86, 14.98)]) if a > 13.5
+                      else [dict(w) for w in principal if a - 0.05 <= (w["s"] + w["e"]) / 2 <= b + 0.05])
+r = _limpo([(w["w"], w["s"], w["e"]) for w in principal], voz, ouviu)
+confere("bateria 7: 2ª escuta com 'deixe' x 'deixa' acha o recomeço e fica só ele",
+        r.count("Então") == 1 and r.endswith("depois, porque a"), r)
+r = _sem_e2(_e2([("Esse", 1.0, 1.2), ("aqui", 1.2, 1.4), ("é", 1.4, 1.5), ("falso,", 1.5, 1.9), ("falso", 2.3, 2.6, 1),
+                 ("e", 2.6, 2.7), ("esse", 2.7, 2.9), ("original.", 2.9, 3.4)]))
+confere("2ª escuta nunca tira 'falso' (repetição proposital)", r.count("falso") == 2, r)
+
 # roteiro real inteiro (IMG 0008): a regra nova não pode tirar nada além do que já saía antes
 caso = json.loads((AQUI / "casos" / "img0008_transcricao.json").read_text(encoding="utf-8"))
 _, rem = ed.limpar_tentativas([dict(w) for w in caso["palavras"]], voz=caso.get("trechos_voz"))
