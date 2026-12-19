@@ -694,7 +694,7 @@ def limpar_tentativas(words, janela=25.0, voz=None):
         # o recomeço pode estar quebrado em vários pedaços ("Isso porque..." [pausa] "Isso porque a lente"):
         # compara com a fala seguinte inteira (até 3 pedaços)
         ub_ext = [i for u in ativos[pos:pos + 3] for i in u if manter[i]]
-        k = _fim_recomecado(ua, ub_ext, toks, words)
+        k = _fim_recomecado(ua, ub_ext, toks, words, gap)
         if not k:
             continue
         if fechou:
@@ -753,6 +753,40 @@ def limpar_tentativas(words, janela=25.0, voz=None):
                 tirar(bloco[0], i, "recomeço achado na 2ª escuta")
                 break
         i = run[-1] + 1
+    # 1j) CHAMADA FINAL REFEITA (19/12, IMG 0007): na parte final do vídeo a pessoa grava a chamada, não gosta e
+    #     grava de novo começando igual ("Se estiver aparecendo é porque realmente está disponível. Aproveita." [6 s]
+    #     "Se estiver aparecendo não dá bobeira, já aproveita..."). As duas são frases completas, então as regras de
+    #     tentativa não tiravam. Aqui: frase completa no último terço da fala, a frase seguinte (até 10 s depois)
+    #     começa com as MESMAS 3+ palavras e não é lista ("tem na cor preta. Tem na cor marrom.") -> fica a última.
+    frs, cur = [], []
+    for i in range(n):
+        if not manter[i] or not toks[i]:
+            continue
+        if cur and words[i]["s"] - words[cur[-1]]["e"] >= 1.0:
+            frs.append(cur); cur = []        # pausa longa também fecha a fala ("...é porque ainda" [6 s] "Se...")
+        cur.append(i)
+        if re.search(r"[.?!…]$", words[i]["w"]):
+            frs.append(cur); cur = []
+    if cur:
+        frs.append(cur)
+    if frs:
+        t_ini, t_fim = words[frs[0][0]]["s"], words[frs[-1][-1]]["e"]
+        corte_final = t_ini + 0.67 * (t_fim - t_ini)
+        for a in range(len(frs) - 1):
+            fa = frs[a]
+            ta = [toks[i] for i in fa]
+            if len(ta) < 5 or words[fa[0]]["s"] < corte_final or not manter[fa[0]] or set(ta) & COMPARACAO:
+                continue
+            for b in range(a + 1, min(len(frs), a + 4)):
+                fb = frs[b]
+                tb = [toks[i] for i in fb]
+                meio = [i for f in frs[a + 1:b] for i in f]
+                if words[fb[0]]["s"] - words[fa[-1]]["e"] > 10.0 or len(meio) > 4:
+                    break
+                if (len(tb) >= 5 and _junto(ta[:3]) == _junto(tb[:3]) and not _so_troca_o_fim(ta, tb, len(tb))
+                        and not set(tb) & COMPARACAO):
+                    tirar(fa[0], fb[0], "chamada final refeita")   # a tentativa e o resto dela ("Aproveita.")
+                    break
     un = [u for u in ([i for i in u if manter[i]] for u in un) if u]
     # 1) recomeços entre pedaços
     for a, ua in enumerate(un):
@@ -1045,7 +1079,7 @@ def _som(t):
     t = t.replace("ph", "f").replace("y", "i").replace("w", "u").replace("k", "c").replace("ss", "s")
     return re.sub(r"o$", "u", re.sub(r"e$", "i", t))
 
-def _fim_recomecado(ua, ub, toks, words):
+def _fim_recomecado(ua, ub, toks, words, gap=0.0):
     """Quantas palavras do FIM do pedaço ua a pessoa repetiu no COMEÇO do pedaço ub (0 = nenhuma). Pega também a
     última palavra cortada no meio ("isso porque e-" / "isso porque ele")."""
     tb = [toks[i] for i in ub]
@@ -1071,6 +1105,13 @@ def _fim_recomecado(ua, ub, toks, words):
                         and tb[m - 1][0] == cauda[-1][0] \
                         and difflib.SequenceMatcher(None, _som(tb[m - 1]), _som(cauda[-1])).ratio() >= 0.6:
                     return k
+        # 4+ palavras iguais e a última trocada, parando SEM pontuação e com pausa longa antes de recomeçar
+        # ("se estiver aparecendo é porque ainda" [6 s] "Se estiver aparecendo é porque realmente está..."): a
+        # pessoa desistiu da frase. Lista fecha com vírgula/ponto ("ele serve para rosto quadrado, ...") e fica.
+        if k >= 5 and gap >= 1.0 and not re.search(r"[,.;:!?…-]$", ultima["w"].rstrip()):
+            ini = _junto(cauda[:-1])
+            if any(_junto(tb[:m]) == ini and len(tb) > m for m in range(max(1, k - 2), min(len(tb), k) + 1)):
+                return k
         if k >= 2 and (len(cauda[-1]) >= 2 or hifen):
             cortada = hifen or ultima["w"].rstrip().endswith(("...", "…")) or ultima.get("p", 1.0) < 0.5
             inicio = _junto(cauda[:-1])

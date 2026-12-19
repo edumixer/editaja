@@ -1328,8 +1328,12 @@ def _ajuste_heuristica(fala, pedido):
             achados = [i for i in achados if fala[i]["t"] <= 12.0]   # falou do gancho: só o começo do vídeo
             if not achados:
                 continue        # o trecho citado não está mais no gancho (já foi corrigido): não corta fala boa
+        repete = bool(re.search(r"repet|repit|de novo|novamente|duas vezes|2x", pedido, re.I))
+        if repete:   # a 1ª vez é a que tem outra vez DEPOIS (o tempo que a pessoa cita pode estar uns segundos fora)
+            com_depois = [i for i in achados if any(j > i and fala[j]["t"] - fala[i]["t"] <= 25 for j in achados)]
+            achados = com_depois or achados
         i = min(achados, key=lambda i: abs(fala[i]["t"] - t_ref) if t_ref is not None else i)
-        if re.search(r"repet|repit|de novo|novamente|duas vezes|2x", pedido, re.I):
+        if repete:
             prox = [j for j in range(i + 1, len(toks) - 1)
                     if toks[j] == toks[i] and (len(alvo) < 2 or toks[j + 1] == toks[i + 1]) and fala[j]["t"] - fala[i]["t"] <= 25]
             if prox:
