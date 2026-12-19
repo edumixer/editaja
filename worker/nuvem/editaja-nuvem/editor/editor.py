@@ -248,6 +248,11 @@ def transcribe(video, model=None, dicas=None):
     m = WhisperModel(model or WHISPER_MODELO, device="cpu", compute_type="int8",
                      download_root=WHISPER_PASTA if os.path.isdir(WHISPER_PASTA) else None,
                      cpu_threads=os.cpu_count() or 4)
+    try:   # mesma entrada = mesma transcrição: o "plano B" do Whisper (temperatura > 0) sorteia palavras; com a semente
+        import ctranslate2   # fixa, rodar o mesmo vídeo duas vezes dá o MESMO corte (a bateria mostrou cortes mudando)
+        ctranslate2.set_random_seed(1234)
+    except Exception:
+        pass
     words = []
     for s, e in _janelas(chunks):
         s0 = max(0.0, s - 0.15)
@@ -270,6 +275,31 @@ def transcribe(video, model=None, dicas=None):
                 words.append({"s": round(float(s0 + w.start), 3), "e": round(float(s0 + w.end), 3), "w": txt,
                               "p": round(float(w.probability), 3)})
     words = _ajustar_ao_audio(words, chunks)
+
+    def ouvir(a, b):
+        """Transcreve SÓ o trecho [a, b] (sem o resto da fala em volta)."""
+        s0 = max(0.0, a - 0.1)
+        trecho = audio[int(s0 * 16000): int((b + 0.15) * 16000)]
+        try:
+            import ctranslate2
+            ctranslate2.set_random_seed(1234)
+        except Exception:
+            pass
+        segs2, _ = m.transcribe(trecho, language="pt", task="transcribe", beam_size=5, word_timestamps=True,
+                                condition_on_previous_text=False, initial_prompt=prompt, vad_filter=False,
+                                hotwords=", ".join(dicas) if dicas else None, temperature=[0.0, 0.2])
+        out = []
+        for sg in segs2:
+            if ALUCINACOES.search(sg.text or "") or (sg.no_speech_prob > 0.6 and sg.avg_logprob < -0.8):
+                continue
+            for w in sg.words or []:
+                txt = w.word.strip()
+                if txt and not re.fullmatch(r"[\[\(].*[\]\)]", txt) and w.probability >= 0.3:
+                    out.append({"s": round(float(s0 + w.start), 3), "e": round(float(s0 + w.end), 3), "w": txt,
+                                "p": round(float(w.probability), 3)})
+        return out
+    log_escuta = []
+    words = segunda_escuta(words, chunks, ouvir, log=log_escuta)
     # nome do produto com a grafia certa (palavra a palavra, ex.: "serum" -> "Sérum")
     for d in dicas:
         if len(d.split()) == 1 and len(d) >= 4:
@@ -279,9 +309,122 @@ def transcribe(video, model=None, dicas=None):
                     w["w"] = d + w["w"][len(core):]
     frases = frases_das_palavras(words)
     json.dump({"frases": frases, "palavras": words, "trechos_voz": [[round(a, 3), round(b, 3)] for a, b in chunks],
+               "escuta2": log_escuta,
                "modelo": f"faster-whisper {model or WHISPER_MODELO}", "versao": 3},
               open(tr_path, "w"), ensure_ascii=False, indent=1)
     print(f"{len(frases)} frases, {len(words)} palavras -> {tr_path}")
+
+def _esticada(w):
+    """Palavra que durou bem mais do que o tamanho dela pede ("o" com 0,57 s): o Whisper esticou a palavra por cima
+    de fala que ele não escreveu (na bateria de áudio, era o recomeço "mas também" escondido dentro do "tem")."""
+    letras = len(norm(w["w"]))
+    esperado = 0.12 + 0.07 * max(1, letras)
+    dur = w["e"] - w["s"]
+    return dur > 1.5 * esperado and dur - esperado > 0.2
+
+
+def _parecida(a, b):
+    """Mesma palavra, ou escrita diferente pela transcrição ("deixa"/"deixe", "Ryu"/"Rio")."""
+    if a == b or _ESCRITA.get(a, a) == _ESCRITA.get(b, b):
+        return True
+    return len(a) >= 3 and len(b) >= 3 and a[0] == b[0] and \
+        difflib.SequenceMatcher(None, _som(a), _som(b)).ratio() >= 0.75
+
+
+def _falada(w):
+    """Palavra normalizada com a forma escrita aberta ("tá" -> "esta", "pra" -> "para")."""
+    t = norm(w)
+    return _ESCRITA.get(t, t)
+
+
+def segunda_escuta(words, chunks, ouvir, janela=10.0, log=None):
+    """O Whisper "limpa" repetição: quando a pessoa fala "isso porque... isso porque a lente", ele muitas vezes
+    escreve "isso porque" UMA vez só (achado na bateria de áudio de 18/12: em 24 de 40 erros inseridos com a voz real
+    da Natana o pedaço repetido não aparecia na transcrição, e aí nenhuma regra de corte consegue tirá-lo).
+    O que a 3ª rodada mostrou: ele escreve a TENTATIVA (o pedaço que fica pendurado antes da pausa) e "engole" o
+    recomeço, esticando a 1ª palavra depois da pausa por cima dele ("mas também" [pausa] "tem" de 0,55 s).
+    Por isso o trecho de voz é ouvido de novo SOZINHO (sem a frase do lado, ele não tem o que "juntar") quando:
+    a fala antes dele ficou pendurada (sem ponto final), ou ele tem tempo sem palavra, ou começa com palavra esticada.
+    Se a 2ª escuta tem palavras a mais que repetem a fala de perto (até 10 s antes ou depois), o trecho passa a usar
+    as palavras e os tempos da 2ª escuta: é o recomeço que tinha sumido, e as regras de "fica só a última" tiram a
+    tentativa. Palavra a mais que não repete nada por perto não entra (evita invenção do Whisper)."""
+    words = sorted(words, key=lambda w: w["s"])
+    novos_total = []
+    for a, b in chunks:
+        if b - a < 0.3:
+            continue
+        dentro = [w for w in words if a - 0.05 <= (w["s"] + w["e"]) / 2 <= b + 0.05]
+        coberto = sum(max(0.0, min(b, w["e"]) - max(a, w["s"])) for w in dentro)
+        antes = [w for w in words if w["e"] <= a + 0.05 and (w["s"] + w["e"]) / 2 < a - 0.05]
+        pendurada = bool(antes) and a - antes[-1]["e"] <= 3.0 and a - antes[-1]["e"] >= 0.15 \
+            and not re.search(r"[.?!…]$", antes[-1]["w"])
+        esticada = any(_esticada(w) for w in dentro[:3])
+        if (b - a) - coberto < 0.35 and not pendurada and not esticada:
+            continue
+        try:
+            ws2 = ouvir(a, b)
+        except Exception as e:     # a 2ª escuta é um reforço: se falhar, fica a transcrição normal
+            print("2ª escuta falhou:", e)
+            continue
+        fora = [w for w in words if not (a - 0.05 <= (w["s"] + w["e"]) / 2 <= b + 0.05)]
+
+        def _repetida(w):    # palavra que a 2ª escuta pegou da borda e que já está fora do trecho, no mesmo tempo
+            return any(norm(x["w"]) == norm(w["w"]) and min(x["e"], w["e"]) - max(x["s"], w["s"])
+                       > 0.3 * min(x["e"] - x["s"], w["e"] - w["s"]) for x in fora)
+        ws2 = [w for w in ws2 if norm(w["w"]) and a - 0.05 <= (w["s"] + w["e"]) / 2 <= b + 0.05 and not _repetida(w)]
+        t1 = [_falada(w["w"]) for w in dentro]     # "tá" = "está", "pra" = "para": a 2ª escuta escreve diferente
+        t2 = [_falada(w["w"]) for w in ws2]
+        if log is not None:     # registro para conferir depois (fica no json da transcrição)
+            log.append({"trecho": [round(a, 2), round(b, 2)], "antes": " ".join(w["w"] for w in dentro),
+                        "ouviu": " ".join(w["w"] for w in ws2), "entrou": False})
+        sm = difflib.SequenceMatcher(None, t1, t2, autojunk=False)
+        extras = []
+        for op, i1, i2, j1, j2 in sm.get_opcodes():
+            if op == "insert" or (op == "replace" and j2 - j1 > i2 - i1):
+                extras.append([w for w in ws2[j1:j2] if norm(w["w"])])
+        if not dentro:
+            extras = [[w for w in ws2 if norm(w["w"])]]
+        aceitos = []
+        for ex in extras:
+            if not ex or (len(ex) == 1 and len(norm(ex[0]["w"])) < 4):
+                continue     # 1 palavrinha a mais ("que", "e") é variação do Whisper, não recomeço
+            perto = [_falada(x["w"]) for x in words
+                     if ex[0]["s"] - janela <= x["s"] <= ex[-1]["e"] + janela and norm(x["w"])]
+            te = [_falada(w["w"]) for w in ex]
+            if _cobertura(te, perto) >= 0.8 or (len(te) >= 3 and sum(any(_parecida(t, u) for u in perto) for t in te) == len(te)):
+                aceitos += ex
+        if not aceitos:
+            continue
+        cobertura_igual = sum(i2 - i1 for op, i1, i2, j1, j2 in sm.get_opcodes() if op == "equal")
+        if dentro and cobertura_igual < 0.5 * len(dentro):
+            continue                          # 2ª escuta muito diferente da 1ª: não confia
+        for w in aceitos:
+            w["escuta2"] = True
+        if log is not None:
+            log[-1]["entrou"] = True
+        # o trecho fica: palavras iguais e o recomeço achado com o tempo da 2ª escuta; o resto, como a 1ª escreveu
+        # ("Calorias, o seu peso." da 2ª escuta: entra "Calorias, o", mas "pacing" continua "pacing")
+        aceitos_ids = {id(w) for w in aceitos}
+        novo = []
+        for op, i1, i2, j1, j2 in sm.get_opcodes():
+            if op == "equal":
+                novo += ws2[j1:j2]
+            elif op == "delete":
+                novo += dentro[i1:i2]
+            elif op == "insert":
+                novo += [w for w in ws2[j1:j2] if id(w) in aceitos_ids]
+            elif any(id(w) in aceitos_ids for w in ws2[j1:j2]):
+                novo += ws2[j1:j2]
+            else:
+                novo += dentro[i1:i2]
+        ids = {id(w) for w in dentro}
+        words = sorted([w for w in words if id(w) not in ids] + novo, key=lambda w: w["s"])
+        novos_total += aceitos
+    if novos_total:
+        print(f"2ª escuta: {len(novos_total)} palavras que a transcrição tinha juntado:",
+              " ".join(w["w"] for w in novos_total))
+    return words
+
 
 def _ajustar_ao_audio(words, chunks, max_dur=1.0):
     """O Whisper às vezes 'estica' uma palavra por cima de um silêncio ou de uma tentativa abandonada
@@ -534,18 +677,41 @@ def limpar_tentativas(words, janela=25.0, voz=None):
     #     "porque", "pra" e "para" contam igual. Frase terminada com . ? ! ("Comprei para mim. Para mim ficou...")
     #     é frase de verdade e não é tocada; palavra de ênfase ("muito, muito", "falso, falso") também não.
     ativos = [u for u in un if manter[u[0]] and not _so_enchimento(u, toks)]
-    for ua, ub in zip(ativos, ativos[1:]):
-        if not manter[ua[-1]] or not manter[ub[0]]:
+    for pos in range(1, len(ativos)):
+        ub = ativos[pos]
+        # a tentativa pode ter ficado quebrada em pedaços ("mais marcado, | ainda..." / "mais marcado, | ainda assim"):
+        # junta com até 2 pedaços anteriores, sem atravessar um fim de frase
+        ua = [i for u in ativos[max(0, pos - 3):pos] for i in u if manter[i]]
+        if not ua or not manter[ub[0]]:
             continue
         gap = words[ub[0]]["s"] - words[ua[-1]]["e"]
         ultima = words[ua[-1]]["w"].rstrip()
-        if gap > 8.0 or (re.search(r"[.?!]$", ultima) and not ultima.endswith(("...", "…"))):
+        fechou = bool(re.search(r"[.?!]$", ultima)) and not ultima.endswith(("...", "…"))
+        if gap > 8.0:
             continue
-        k = _fim_recomecado(ua, ub, toks, words)
+        # o recomeço pode estar quebrado em vários pedaços ("Isso porque..." [pausa] "Isso porque a lente"):
+        # compara com a fala seguinte inteira (até 3 pedaços)
+        ub_ext = [i for u in ativos[pos:pos + 3] for i in u if manter[i]]
+        k = _fim_recomecado(ua, ub_ext, toks, words)
         if not k:
             continue
+        if fechou:
+            # a transcrição pôs ponto porque ela parou ("...ciclo menstrual, entre várias outras funcionalidades."
+            # [2 s] "entre várias outras funcionalidades para você usar"). Só vale se a parte repetida é uma ORAÇÃO
+            # que começou depois de vírgula, com 3+ palavras e a 2ª vez continua. "Comprei um para mim. Para mim
+            # ficou perfeito" e "Essa é a cor marrom. A cor marrom é..." são frases de verdade e ficam.
+            antes_cauda = words[ua[-k] - 1]["w"].rstrip() if ua[-k] > 0 else "."
+            # ou: 4+ palavras repetidas IGUAIS, grudadas no fim de outra frase ("mais aberto e olha que legal."
+            # [2 s] "E olha que legal, ele combina..."), com pausa e a 2ª vez continuando
+            igual = _junto([toks[i] for i in ua[-k:]]) == _junto([toks[i] for i in ub_ext[:k]])
+            grudada = ua[-k] > 0 and manter[ua[-k] - 1] and not re.search(r"[.?!]$", antes_cauda)
+            if not ((k >= 3 and antes_cauda.endswith((",", ";")) and len(ub_ext) > k)
+                    or (k >= 4 and igual and grudada and gap >= 0.5 and len(ub_ext) > k)):
+                continue
+        if any(re.search(r"[.?!]$", words[i]["w"]) and not words[i]["w"].endswith(("...", "…")) for i in ua[-k:-1]):
+            continue      # a parte repetida atravessa um fim de frase: são frases diferentes
         cauda = [toks[i] for i in ua[-k:]]
-        if set(cauda) <= PALAVRAS_PROTEGIDAS or _contraste(cauda, [toks[i] for i in ub[:k + 2]]):
+        if set(cauda) <= PALAVRAS_PROTEGIDAS or _contraste(cauda, [toks[i] for i in ub_ext[:k + 2]]):
             continue
         if k == 1 and not ((cauda[0] in PENDURADAS | CONECTIVOS | NOVA_ORACAO and gap >= 0.3)
                            or (not re.search(r"[.,;:?!…]$", ultima) and gap >= 1.0 and len(cauda[0]) >= 3)):
@@ -554,6 +720,37 @@ def limpar_tentativas(words, janela=25.0, voz=None):
         tirar(ua[-k], ua[-1] + 1, "recomeço do fim da fala")
     # o que já saiu não conta mais nas regras seguintes (o pedaço "A lente é clara, isso porque..." vira só
     # "A lente é clara," e não é mais confundido com uma tentativa da frase seguinte)
+    # 1h) RECOMEÇO ACHADO NA 2ª ESCUTA (bateria de áudio 7): a 2ª escuta só põe palavras que repetem a fala de perto,
+    #     então o pedaço logo antes, que começa com a mesma palavra ("Então eu" [pausa] "Então vou tentar", "mais
+    #     largo e mais" / "Mais largo e ele"), é a tentativa. Sai o pedaço (até 5 palavras, sem fim de frase).
+    i = 0
+    while i < n:
+        if not (words[i].get("escuta2") and manter[i] and toks[i]) or (i > 0 and words[i - 1].get("escuta2")):
+            i += 1
+            continue
+        run = [x for x in range(i, n) if words[x].get("escuta2") and toks[x]]
+        run = run[:next((r for r in range(1, len(run)) if run[r] != run[r - 1] + 1), len(run))]
+        antes = []
+        for x in range(i - 1, -1, -1):
+            if not toks[x] or not manter[x]:
+                continue
+            if re.search(r"[.?!]$", words[x]["w"]) and not words[x]["w"].endswith(("...", "…")):
+                break
+            antes.insert(0, x)
+            if len(antes) >= 5:
+                break
+        for c, j in enumerate(antes):
+            bloco = antes[c:]
+            ant = words[j - 1]["w"].rstrip() if j > 0 else "."
+            comeca = j == 0 or re.search(r"[.,;:?!…]$", ant) or words[j]["s"] - words[j - 1]["e"] >= 0.15
+            tb = [toks[x] for x in bloco]
+            rt = [toks[x] for x in run]
+            cobre = sum(any(_parecida(t, u) for u in tb) for t in rt) / len(rt)
+            if (_parecida(toks[j], toks[i]) and comeca and cobre >= 0.6 and not set(tb) & COMPARACAO
+                    and not set(tb) <= PALAVRAS_PROTEGIDAS):
+                tirar(bloco[0], i, "recomeço achado na 2ª escuta")
+                break
+        i = run[-1] + 1
     un = [u for u in ([i for i in u if manter[i]] for u in un) if u]
     # 1) recomeços entre pedaços
     for a, ua in enumerate(un):
@@ -581,7 +778,11 @@ def limpar_tentativas(words, janela=25.0, voz=None):
                 fw = words[ua[-1]]
                 fechado = (re.search(r"[.?!,;]$", fw["w"]) and not fw["w"].endswith(("...", "…"))
                            and ta[-1] not in PENDURADAS and fw.get("p", 1.0) >= 0.5)
-                if fechado and _so_troca_o_fim(ta, seguinte):
+                if fechado and _so_troca_o_fim(ta, seguinte, _tam_frase(words, toks, ub[0])):
+                    eh = False
+                # frase fechada de comparação ("Esse aqui é falso," [pausa] "e esse aqui é falso também."): cada
+                # "falso" é dito de propósito (uma imagem por "falso"), nunca é tentativa
+                if fechado and set(ta) & COMPARACAO:
                     eh = False
             if eh and _contraste(ta, seguinte[:len(ta) + 2]):
                 eh = False   # "esse aqui é falso ... esse aqui é o original": comparação proposital, não erro
@@ -589,7 +790,7 @@ def limpar_tentativas(words, janela=25.0, voz=None):
                 # fala de verdade entre a tentativa e o refazer (> 2 palavras de outro assunto) = não é tentativa
                 meio = [toks[i] for u in un[a + 1:b] if manter[u[0]] for i in u
                         if not (len(u) > 1 and toks[u[0]] == ta[0])]
-                if len(meio) > 2:
+                if len(meio) > 2 and not _meio_atrapalhado(words, toks, un[a + 1:b], ta, tb, ub):
                     break
                 fim = ub[0] if words[ub[0]]["s"] - words[ua[0]]["s"] <= 15 else ua[-1] + 1
                 tirar(ua[0], fim, "tentativa repetida")
@@ -619,7 +820,7 @@ def limpar_tentativas(words, janela=25.0, voz=None):
             fw = words[ua[-1]]
             fechado = (re.search(r"[.?!,;]$", fw["w"]) and not fw["w"].endswith(("...", "…"))
                        and toks[ua[-1]] not in PENDURADAS and fw.get("p", 1.0) >= 0.5)
-            if fechado and _so_troca_o_fim(ta, seg):
+            if fechado and (_so_troca_o_fim(ta, seg, _tam_frase(words, toks, ub[0])) or set(ta) & COMPARACAO):
                 continue   # frase fechada que só começa igual = lista ("Tem na cor preta. Tem na cor marrom.")
             if len(meio) <= 2 and _cobertura(ta, seg) >= 0.7 and len(seg) >= len(ta) - 1 and not _contraste(ta, seg):
                 tirar(ua[0], ua[-1] + 1, "tentativa refeita depois")
@@ -655,7 +856,7 @@ def limpar_tentativas(words, janela=25.0, voz=None):
         # mas os pedaços são quebrados em pausas de 0,3 s: no meio de qualquer frase longa o pedaço fica sem ponto, e
         # quando a fala seguinte repetia o nome do produto ("Saint-Germain", "relógio") o pedaço era apagado como
         # "tentativa". Era isso que cortava palavras no fim das falas (relato de 08/12, ~0:20 do vídeo).
-        pendurada = toks[ua[-1]] in PENDURADAS
+        pendurada = toks[ua[-1]] in PENDURADAS and not ultima.lower().startswith("é")   # "é" verbo != "e"
         ps = [words[i].get("p", 1.0) for i in ua[-2:]]
         enchimento = (any(toks[i] in ENCHIMENTO for i in ua[-3:])
                       or any(toks[i] in ENCHIMENTO for u in un[a + 1:b] for i in u))
@@ -667,7 +868,10 @@ def limpar_tentativas(words, janela=25.0, voz=None):
         if completa and not enchimento:
             continue          # frase inteira e sem "blá blá": pode ser gancho/CTA alternativo, não é tentativa
         # a fala seguinte precisa RECOMEÇAR a ideia (vir depois de uma parada de verdade), não só continuar a frase
-        if gap < 0.45 and not (enchimento or ruido):
+        # a parada é medida até a PRÓXIMA PALAVRA FALADA (mesmo que ela já tenha saído como tentativa): em
+        # "que é, inclusive, com... inclusive, com proteção" ela não parou depois do "é" (IMG 4954)
+        parada = min(gap, words[ua[-1] + 1]["s"] - words[ua[-1]]["e"]) if ua[-1] + 1 < n else gap
+        if parada < 0.45 and not (enchimento or ruido):
             continue
         if (comum >= 2 and ov >= 0.5 and (sinal or pendurada)) or (comum >= 1 and ov >= 0.3 and sinal and len(ta) <= 10):
             fim = ub[0]       # sai a tentativa e o "blá blá" entre ela e o recomeço
@@ -756,6 +960,13 @@ def limpar_tentativas(words, janela=25.0, voz=None):
                 if achou:
                     break
         i = i + 1
+    # 2b) palavrinha dobrada sem pausa ("esse óculos aqui, aqui, inclusive", IMG 4954): sai a 1ª. Só palavras de
+    #     apoio; "muito, muito", "falso, falso", "corre, corre" e "não, não" são de propósito e ficam.
+    for i in range(n - 1):
+        cru = lambda k: re.sub(r"[^\w]", "", words[k]["w"].lower())    # com acento: "e" (conjunção) != "é" (verbo)
+        if (manter[i] and manter[i + 1] and toks[i] and cru(i) == cru(i + 1) and toks[i] in DOBRA_TIRA
+                and words[i + 1]["s"] - words[i]["e"] < 0.6 and not re.search(r"[.?!]$", words[i]["w"])):
+            tirar(i, i + 1, "palavra dobrada")
     # 1f) conectivo solto no FIM de uma fala, antes de uma parada longa ("...com qualquer look, então..." [9 s]):
     #     a pessoa ia continuar e parou. Sozinho ele emendava na parte seguinte do vídeo ("então a Saint Germain não
     #     trabalha...", achado em 11/12 no vídeo exportado). Sai só a palavra; o resto da fala fica.
@@ -770,6 +981,8 @@ def limpar_tentativas(words, janela=25.0, voz=None):
     removidos.sort(key=lambda r: r["s"])
     return manter, removidos
 
+DOBRA_TIRA = {"aqui", "ali", "la", "o", "a", "os", "as", "um", "uma", "de", "da", "do", "que", "e", "eu", "ele",
+              "ela", "pra", "para", "com", "no", "na", "esse", "essa", "isso", "se", "me", "ta", "tipo", "ai"}
 SOLTO_FIM = {"entao", "e", "ai", "mas", "tipo", "porque", "que"}
 
 _ESCRITA = {"pra": "para", "pro": "parao", "pros": "paraos", "pras": "paraas", "ta": "esta", "to": "estou",
@@ -781,14 +994,54 @@ def _junto(toks):
     return "".join(_ESCRITA.get(t, t) for t in toks)
 
 
-def _so_troca_o_fim(ta, tb):
+def _meio_atrapalhado(words, toks, unidades, ta, tb, ub):
+    """Entre a 1ª tentativa e o refazer a pessoa continuou um pouco, se enrolou e PAROU para recomeçar do zero.
+    Caso real (IMG 4954): "é aquele óculos elegante. Pra uma mulher mais tradicional, não é tradicional." [3 s]
+    "é aquele óculos elegante para uma mulher mais clássica." Vale só quando:
+      - o refazer começa repetindo a 1ª fala INTEIRA (ela recomeçou do mesmo ponto);
+      - o meio é curto (até 12 palavras), sem pergunta no fim ("..., não é?" é fala normal);
+      - o meio mostra que ela se enrolou: palavra que a transcrição não entendeu, "blá blá"/"ahn", reticências
+        ou autocorreção ("não é", "não, é");
+      - ela parou (>= 1 s) antes de recomeçar."""
+    idx = [i for u in unidades for i in u]
+    if not idx or len(idx) > 12 or len(ta) < 2 or tb[:len(ta)] != ta:
+        return False
+    ultima = words[idx[-1]]["w"].rstrip()
+    if ultima.endswith("?") or words[ub[0]]["s"] - words[idx[-1]]["e"] < 1.0:
+        return False
+    tm = [toks[i] for i in idx]
+    enrolou = (any(words[i].get("p", 1.0) < 0.5 for i in idx) or any(t in ENCHIMENTO for t in tm)
+               or ultima.endswith(("...", "…", "-"))
+               or any(tm[k] == "nao" and tm[k + 1] == "e" for k in range(len(tm) - 1)))
+    return enrolou
+
+
+def _tam_frase(words, toks, i0):
+    """Quantas palavras tem a frase que começa em i0 (até o . ? ! que a fecha)."""
+    n = 0
+    for k in range(i0, min(len(words), i0 + 40)):
+        n += bool(toks[k])
+        if re.search(r"[.?!]$", words[k]["w"]) and not words[k]["w"].endswith(("...", "…")):
+            break
+    return n
+
+
+def _so_troca_o_fim(ta, tb, nb=None):
     """Lista falada: as duas falas são iguais menos a ÚLTIMA palavra ("Tem na cor preta." / "Tem na cor marrom.",
     "Serve para rosto quadrado." / "Serve para rosto redondo."). Quando a 1ª fala é fechada (termina em . , ! ?)
     isso é fala de verdade e não tentativa. Erro trocando mais coisa ("Que seja pancada e difícil," / "que seja um
     presentaço") continua sendo tentativa."""
     n = len(ta)
+    if nb is not None and nb > n + 2:
+        return False   # a 2ª frase vai bem além (refez e completou): "Vem com essa aqui." / "Vem com essa case para
+                       # você proteger o seu óculos." (IMG 4954) é tentativa, não lista
     return n >= 2 and len(tb) >= n and ta[:-1] == tb[:n - 1] and _junto(ta[-1:]) != _junto(tb[n - 1:n])
 
+
+def _som(t):
+    """Como a palavra soa, para comparar grafias que o Whisper troca em nome de marca ("Ryu" / "Rio")."""
+    t = t.replace("ph", "f").replace("y", "i").replace("w", "u").replace("k", "c").replace("ss", "s")
+    return re.sub(r"o$", "u", re.sub(r"e$", "i", t))
 
 def _fim_recomecado(ua, ub, toks, words):
     """Quantas palavras do FIM do pedaço ua a pessoa repetiu no COMEÇO do pedaço ub (0 = nenhuma). Pega também a
@@ -807,6 +1060,15 @@ def _fim_recomecado(ua, ub, toks, words):
             ini = _junto(cauda[:-1])
             if any(_junto(tb[:m]) == ini and len(tb) > m for m in range(max(1, k - 3), min(len(tb), k + 1) + 1)):
                 return k
+        # última palavra que a transcrição escreveu de outro jeito na tentativa ("mas a Ryu" / "Mas a Rio acabou"):
+        # parecida (mesma 1ª letra, ≥ 60% igual), sem pontuação depois dela, e o recomeço continua
+        if k >= 3 and len(cauda[-1]) >= 3 and not re.search(r"[,.;:!?]$", ultima["w"].rstrip()):
+            ini = _junto(cauda[:-1])
+            for m in range(max(1, k - 2), min(len(tb), k + 1) + 1):
+                if len(tb) > m and _junto(tb[:m - 1]) == ini and tb[m - 1] != cauda[-1] and len(tb[m - 1]) >= 3 \
+                        and tb[m - 1][0] == cauda[-1][0] \
+                        and difflib.SequenceMatcher(None, _som(tb[m - 1]), _som(cauda[-1])).ratio() >= 0.6:
+                    return k
         if k >= 2 and (len(cauda[-1]) >= 2 or hifen):
             cortada = hifen or ultima["w"].rstrip().endswith(("...", "…")) or ultima.get("p", 1.0) < 0.5
             inicio = _junto(cauda[:-1])

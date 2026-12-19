@@ -39,8 +39,11 @@ def versao(video_id: str):
 def bruto(video_id: str):
     db = M._db()
     v = db.table("videos").select("*").eq("id", video_id).single().execute().data
-    cache = str(pathlib.PurePosixPath(v["bruto_path"].removeprefix("r2:")).parent / "transcricao-v3.json")
-    tr = json.loads(db.storage.from_("brutos").download(cache))
+    pasta = pathlib.PurePosixPath(v["bruto_path"].removeprefix("r2:")).parent
+    try:
+        tr = json.loads(db.storage.from_("brutos").download(str(pasta / "transcricao-v4.json")))
+    except Exception:
+        tr = json.loads(db.storage.from_("brutos").download(str(pasta / "transcricao-v3.json")))
     existe = False
     try:
         if v["bruto_path"].startswith("r2:"):
