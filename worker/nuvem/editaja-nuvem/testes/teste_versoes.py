@@ -263,5 +263,56 @@ for nome, comb in (("como foi feito em 12/12", fixas), ("automático", {"automat
         confere(f"{r}: termina com a CTA", f.endswith("todas as cores"))
 
 # rótulos para as versões
+# IMG 0007 (19/12): gancho do meio "...em qualquer formato de rosto." falado SEM pausa antes de "O meu rosto é...".
+# A folga do fim do gancho não pode entrar na frase seguinte ("o meu rost-" cortado no meio).
+frs = [{"s": 50.0, "e": 53.5, "texto": "Olha que lindo."},
+       {"s": 53.865, "e": 59.372, "texto": "Esse é um dos modelos que eu mais amei. Isso porque ele se encaixa em qualquer formato de rosto."},
+       {"s": 59.40, "e": 62.0, "texto": "O meu rosto é mais quadrado."}]
+trs = [{"s": 49.9, "e": 62.2, "texto": "", "zoom": 1.0}]
+fx = M._faixa(trs, {"s": 53.865, "e": 59.372}, 70.0, (), frs)
+confere("IMG 0007: gancho do meio termina no fim de 'rosto.' sem puxar o 'O meu rosto' seguinte",
+        fx and fx[-1]["e"] <= 59.40 and fx[0]["s"] >= 53.5)
+fx2 = M._faixa(trs, {"s": 53.865, "e": 59.372}, 70.0, (), [frs[0], frs[1], {"s": 60.5, "e": 62.0, "texto": "O meu rosto."}])
+confere("gancho com pausa depois continua com a folga inteira no fim (não come a última sílaba)",
+        abs(fx2[-1]["e"] - (59.372 + M.FOLGA_FIM)) < 0.001)
+
+# PEDIR AJUSTE (19/12, IMG 0007): o editor lê o que a pessoa escreveu na Aprovação. Sem IA aqui (teste offline):
+# vale a heurística das aspas + tempo citado.
+def _pal(txt, t0, passo=0.3):
+    return [{"w": x, "s": round(t0 + k * passo, 3), "e": round(t0 + k * passo + 0.25, 3), "p": 0.95}
+            for k, x in enumerate(txt.split())]
+
+pal = (_pal("Esse é um dos modelos que eu mais amei.", 0.0) + _pal("Ele é perfeito para o dia a dia.", 30.0)
+       + _pal("Se tiver aparecendo aqui o carrinho", 94.0) + _pal("Se tiver aparecendo o carrinho laranja aqui embaixo, aproveita.", 97.0))
+trs = [{"s": -0.1, "e": 2.6, "texto": ""}, {"s": 29.9, "e": 32.6, "texto": ""}, {"s": 33.0, "e": 93.5, "texto": ""},
+       {"s": 93.9, "e": 100.7, "texto": ""}]
+pedido = ('Faltou cortar uma repetição — aos  58 segundos inicia o CTA "se tiver aparecendo", e depois eu repito '
+          'novamente mas da fotma correta. Cortar esse primeiro dos 58 seg')
+with mock.patch.object(M, "_ajuste_ia", return_value=None):
+    fala0 = M._palavras_no_final(trs, pal, 1.1)
+    t_tent = next(w["t"] for w in fala0 if w["w"] == "Se")
+    novos, feito = M._aplicar_ajustes(trs, pal, [pedido], 1.1)
+    fala1 = [w["w"] for w in M._palavras_no_final(novos, pal, 1.1)]
+confere(f"pedir ajuste: a tentativa da CTA (no vídeo em {t_tent:.0f} s) sai e fica a CTA certa",
+        " ".join(fala1).endswith("perfeito para o dia a dia. Se tiver aparecendo o carrinho laranja aqui embaixo, aproveita.")
+        and fala1.count("Se") == 1 and feito and feito[0]["texto"] == "Se tiver aparecendo aqui o carrinho")
+corte = [t for t in novos if t["s"] > 90]
+confere("pedir ajuste: o corte começa depois da fala anterior e para antes do 'Se' certo (nenhuma palavra pela metade)",
+        not any(t["s"] < 94.5 < t["e"] for t in corte) and any(t["s"] <= 97.0 and t["e"] >= 97.3 for t in corte)
+        and all(t["e"] <= 93.5 or t["s"] >= 96.9 for t in novos))
+pedido2 = 'Cortou o fim de uma palavra — No gancho inicial, cortou a frase "o meu rosto.." da pra tirar a frase inteira'
+pal2 = (_pal("Esse é um dos modelos que eu mais amei.", 0.0) + _pal("Ele tem proteção e é leve.", 10.0)
+        + _pal("O meu rosto é mais quadrado.", 30.0))
+trs2 = [{"s": -0.1, "e": 2.6, "texto": ""}, {"s": 9.9, "e": 25.0, "texto": ""}, {"s": 29.9, "e": 32.0, "texto": ""}]
+with mock.patch.object(M, "_ajuste_ia", return_value=None):
+    novos2, feito2 = M._aplicar_ajustes(trs2, pal2, [pedido2], 1.1)
+confere("pedir ajuste: pedido sobre o gancho que já foi corrigido NÃO tira a frase boa do meio", novos2 == trs2 and not feito2)
+with mock.patch.object(M, "_ajuste_ia", return_value=None):
+    novos3, feito3 = M._aplicar_ajustes(trs2, pal2, ["Ajustes solicitados"], 1.1)
+confere("pedir ajuste: pedido sem detalhe não muda nada", novos3 == trs2 and not feito3)
+with mock.patch.object(M, "_ajuste_ia", return_value=[(0, 13)]):
+    novos4, feito4 = M._aplicar_ajustes(trs2, pal2, ["tira tudo"], 1.1)
+confere("pedir ajuste: resposta que cortaria quase o vídeo inteiro é ignorada", novos4 == trs2 and not feito4)
+
 print("\n" + ("TUDO OK" if not falhas else f"{len(falhas)} FALHA(S)"))
 sys.exit(1 if falhas else 0)

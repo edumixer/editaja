@@ -358,7 +358,9 @@ def segunda_escuta(words, chunks, ouvir, janela=10.0, log=None):
         antes = [w for w in words if w["e"] <= a + 0.05 and (w["s"] + w["e"]) / 2 < a - 0.05]
         pendurada = bool(antes) and a - antes[-1]["e"] <= 3.0 and a - antes[-1]["e"] >= 0.15 \
             and not re.search(r"[.?!…]$", antes[-1]["w"])
-        esticada = any(_esticada(w) for w in dentro[:3])
+        # palavra esticada em qualquer lugar do trecho: no fim ela engole o começo da frase seguinte ("...formato de
+        # rosto." esticado por cima de "O meu rosto", IMG 0007 de 19/12)
+        esticada = any(_esticada(w) for w in dentro)
         if (b - a) - coberto < 0.35 and not pendurada and not esticada:
             continue
         try:

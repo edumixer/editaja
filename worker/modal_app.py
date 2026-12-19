@@ -837,11 +837,20 @@ def _dentro(trechos, s, e):
     return [dict(t, s=max(t["s"], s), e=min(t["e"], e)) for t in trechos if t["s"] < e and t["e"] > s]
 
 
-def _faixa(trechos, x, total, removidos=()):
+def _faixa(trechos, x, total, removidos=(), frases=None):
     """Trechos de um gancho/CTA, do jeito que o plano cortou (sem respiros e SEM as tentativas erradas).
     Se o plano não tem fala nessa faixa (gancho marcado à mão num lugar sem corte), usa a faixa inteira,
-    tirando o que o plano marcou como tentativa repetida e com folga no fim para não cortar a última sílaba."""
+    tirando o que o plano marcou como tentativa repetida e com folga no fim para não cortar a última sílaba.
+    A folga nunca entra na frase seguinte (nem na anterior): relato de 19/12 (IMG 0007), o gancho do meio "...em
+    qualquer formato de rosto." emendava "o meu rost-", começo da frase seguinte falada sem pausa."""
     s, e = max(0.0, x["s"] - FOLGA_INI), min(total, x["e"] + FOLGA_FIM)
+    if frases:
+        depois = [f["s"] for f in frases if f["s"] >= x["e"] - 0.05]
+        antes = [f["e"] for f in frases if f["e"] <= x["s"] + 0.05]
+        if depois:
+            e = min(e, max(x["e"] + 0.02, min(depois) - 0.02))
+        if antes:
+            s = max(s, min(x["s"] - 0.02, max(antes) + 0.02))
     dentro = _dentro(trechos, s, e)
     if dentro:
         return dentro
@@ -1220,7 +1229,7 @@ def _combinacoes(plano, frases, comb, duracao, deteccao=None, meio=0, surpresas=
         # um gancho e uma CTA: o vídeo normal. Só remonta se as zonas tiraram alguma tentativa do meio.
         h, c = (hooks[0] if hooks else None), (ctas[0] if ctas else None)
         rem = plano.get("removidos") or []
-        tr = (_faixa(plano["trechos"], h, duracao, rem) if h else []) + corpo + (_faixa(plano["trechos"], c, duracao, rem) if c else [])
+        tr = (_faixa(plano["trechos"], h, duracao, rem, frases) if h else []) + corpo + (_faixa(plano["trechos"], c, duracao, rem, frases) if c else [])
         tr = _conferir_versao(tr, h, c, comuns, frases)
         dur = lambda xs: sum(t["e"] - t["s"] for t in xs)
         if not hooks and not ctas or dur(tr) >= dur(plano["trechos"]) - 0.3 or dur(tr) < 0.5 * dur(plano["trechos"]):
@@ -1237,7 +1246,7 @@ def _combinacoes(plano, frases, comb, duracao, deteccao=None, meio=0, surpresas=
     for (i, h), (j, c) in pares:
         rem = plano.get("removidos") or []
         corpo_v = _sem_o_gancho_do_meio(corpo, h, frases) if h and h.get("meio") else corpo
-        tr = (_faixa(plano["trechos"], h, duracao, rem) if h else []) + corpo_v + (_faixa(plano["trechos"], c, duracao, rem) if c else [])
+        tr = (_faixa(plano["trechos"], h, duracao, rem, frases) if h else []) + corpo_v + (_faixa(plano["trechos"], c, duracao, rem, frases) if c else [])
         tr = _limpos(_conferir_versao(tr, h, c, comuns, frases))
         nome_h = ""
         if h and h.get("meio"):
@@ -1247,6 +1256,126 @@ def _combinacoes(plano, frases, comb, duracao, deteccao=None, meio=0, surpresas=
         rot = " + ".join(x for x in (nome_h, f"CTA {j + 1}" if c and len(ctas) > 1 else "") if x)
         saida.append((rot, i, j, tr))
     return saida, hooks, ctas
+
+
+# ---------------------------------------------------------------- PEDIR AJUSTE (relato da Natana, 19/12)
+# Na Aprovação a pessoa escreve o que está errado ("aos 58 segundos inicia o CTA 'se tiver aparecendo', e depois eu
+# repito... Cortar esse primeiro") e o vídeo volta para a edição. Antes o editor refazia IGUAL, sem ler o pedido.
+# Agora: o tempo citado é o do vídeo que ela viu (com a capa de 0,1 s e a 1.1x), então cada palavra mantida ganha o
+# seu tempo no vídeo final; a IA (ou, sem ela, as aspas + o tempo citado) diz quais palavras saem.
+CAPA_S = 0.1
+_RE_TEMPO = re.compile(r"(?:(\d{1,2}):(\d{2}))|(\d{1,3})(?:[.,](\d))?\s*(?:s\b|seg|segundo)", re.I)
+_RE_ASPAS = re.compile(r"[\"“”«»]([^\"“”«»]{2,}?)[\"“”«»]")
+
+
+def _palavras_no_final(trechos, palavras, vel):
+    """Palavras que ficaram no vídeo, com o tempo de cada uma NO VÍDEO FINAL (capa + trechos em 1.1x)."""
+    out, acc = [], CAPA_S
+    for t in trechos:
+        for w in palavras:
+            m = (w["s"] + w["e"]) / 2
+            if t["s"] <= m < t["e"] and _sem_acento(w["w"]).strip():
+                out.append(dict(w, t=round(acc + (max(w["s"], t["s"]) - t["s"]) / vel, 2)))
+        acc += (t["e"] - t["s"]) / vel
+    return out
+
+
+def _ajuste_ia(fala, pedido):
+    """Índices [i, j] das palavras que o pedido manda tirar, pela IA. None se a IA não respondeu."""
+    try:
+        import anthropic
+        linhas = " ".join(f"{i}:{w['w']}" + (f"[{w['t']:.0f}s]" if i % 8 == 0 else "") for i, w in enumerate(fala))
+        msg = anthropic.Anthropic().messages.create(
+            model=os.environ.get("MODELO_IA", "claude-sonnet-5-5"), max_tokens=600,
+            messages=[{"role": "user", "content":
+                "Fala de um vídeo de TikTok já editado, palavra por palavra no formato índice:palavra, com o tempo do vídeo "
+                "em segundos [Ns] a cada 8 palavras:\n\n" + linhas + "\n\nA criadora pediu este ajuste:\n\"" + pedido +
+                "\"\n\nQuais palavras devem SAIR do vídeo para cumprir o pedido? Em repetição, sai a 1ª tentativa e fica "
+                "a última. Tire frases inteiras (do começo da tentativa até antes do recomeço), nunca metade de palavra. "
+                "Se o trecho citado não estiver mais onde o pedido diz (já foi corrigido), não corte nada: nunca tire "
+                "fala boa de outro lugar. Se o pedido não for de cortar fala ou não der para saber, lista vazia.\n"
+                "Responda só JSON: {\"cortar\": [[i_ini, i_fim], ...]}"}])
+        txt = _texto_ia(msg)
+        d = json.loads(txt[txt.index("{"): txt.rindex("}") + 1])
+        return [(int(a), int(b)) for a, b in d.get("cortar", [])]
+    except Exception as e:
+        print("ajuste pela IA falhou:", e)
+        return None
+
+
+def _ajuste_heuristica(fala, pedido):
+    """Sem IA: o trecho entre aspas, perto do tempo citado. "repet..." -> sai do trecho até o recomeço (mesmas
+    2 primeiras palavras mais adiante); senão sai a frase que tem o trecho."""
+    aspas = _RE_ASPAS.findall(pedido)
+    if not aspas:
+        return []
+    m = _RE_TEMPO.search(pedido)
+    t_ref = None
+    if m:
+        t_ref = int(m.group(1)) * 60 + int(m.group(2)) if m.group(1) else int(m.group(3)) + int(m.group(4) or 0) / 10
+    toks = [_sem_acento(w["w"]).strip() for w in fala]
+    out = []
+    for a in aspas:
+        alvo = [x for x in _sem_acento(a).split() if x]
+        if not alvo:
+            continue
+        n = min(len(alvo), 4)
+        achados = [i for i in range(len(toks) - n + 1)
+                   if sum(toks[i + k] == alvo[k] for k in range(n)) >= max(1, n - 1) and toks[i] == alvo[0]]
+        if not achados:
+            continue
+        if re.search(r"gancho|in[ií]cio|come[cç]o", pedido, re.I) and t_ref is None:
+            achados = [i for i in achados if fala[i]["t"] <= 12.0]   # falou do gancho: só o começo do vídeo
+            if not achados:
+                continue        # o trecho citado não está mais no gancho (já foi corrigido): não corta fala boa
+        i = min(achados, key=lambda i: abs(fala[i]["t"] - t_ref) if t_ref is not None else i)
+        if re.search(r"repet|repit|de novo|novamente|duas vezes|2x", pedido, re.I):
+            prox = [j for j in range(i + 1, len(toks) - 1)
+                    if toks[j] == toks[i] and (len(alvo) < 2 or toks[j + 1] == toks[i + 1]) and fala[j]["t"] - fala[i]["t"] <= 25]
+            if prox:
+                out.append((i, prox[0] - 1)); continue
+        # a frase inteira em volta do trecho: volta até o fim da frase anterior e vai até o fim desta
+        a0 = i
+        while a0 > 0 and not re.search(r"[.?!…]$", fala[a0 - 1]["w"]) and fala[a0]["s"] - fala[a0 - 1]["e"] < 0.45:
+            a0 -= 1
+        b0 = i
+        while b0 < len(fala) - 1 and not re.search(r"[.?!…]$", fala[b0]["w"]) and fala[b0 + 1]["s"] - fala[b0]["e"] < 0.45:
+            b0 += 1
+        out.append((a0, b0))
+    return out
+
+
+def _aplicar_ajustes(trechos, palavras, pedidos, vel):
+    """Devolve (trechos sem o que os pedidos mandaram tirar, [o que saiu]). Um pedido por vez, em ordem: cada um
+    foi escrito vendo a versão que já tinha os pedidos anteriores, então o tempo citado é o dessa versão."""
+    feito_total = []
+    dur0 = sum(t["e"] - t["s"] for t in trechos)
+    for pedido in pedidos:
+        if not _RE_ASPAS.search(pedido) and not _RE_TEMPO.search(pedido) and len(pedido.split()) < 4:
+            continue                                  # "Ajustes solicitados": nada para fazer
+        fala = _palavras_no_final(trechos, palavras, vel)
+        if not fala:
+            break
+        faixas = _ajuste_ia(fala, pedido)
+        if faixas is None:
+            faixas = _ajuste_heuristica(fala, pedido)
+        cortes, feito = [], []
+        for a, b in faixas:
+            if not (0 <= a <= b < len(fala)) or b - a > 60:
+                continue                              # pedido mal entendido: nunca apaga meio vídeo
+            ini = fala[a]["s"] - 0.03
+            if a > 0:
+                ini = max(ini, fala[a - 1]["e"] + 0.02)   # nunca come o fim da palavra anterior
+            fim = fala[b + 1]["s"] - 0.03 if b + 1 < len(fala) else fala[b]["e"] + 0.3
+            cortes.append((ini, max(ini, fim)))
+            feito.append({"pedido": pedido[:200], "texto": " ".join(w["w"] for w in fala[a:b + 1]),
+                          "no_video": [fala[a]["t"], fala[b]["t"]]})
+        novos = _subtrair(trechos, cortes) if cortes else trechos
+        if sum(t["e"] - t["s"] for t in novos) < 0.6 * dur0:
+            print("ajuste pediria cortar demais; ignorado:", feito)
+            continue
+        trechos, feito_total = novos, feito_total + feito
+    return trechos, feito_total
 
 
 def _sem_o_gancho_do_meio(corpo, h, frases):
@@ -1466,6 +1595,18 @@ def editar(video_id: str):
                 # (antes era uma depois da outra e 9 x 9 = 81 versões passavam do tempo máximo de 45 min)
                 combos = _versoes_em_paralelo(db, v, combos, ganchos, _ctas, produto_id) or combos
 
+            # PEDIR AJUSTE: o que a pessoa escreveu na Aprovação vale para a versão refeita
+            ajustes_feitos = []
+            if combos and v.get("versao", 1) > 1:
+                try:
+                    pedidos = [c["texto"] for c in (db.table("comentarios").select("texto,created_at").eq("video_id", video_id)
+                                                    .order("created_at").execute().data or []) if (c.get("texto") or "").strip()]
+                    r0, h0, c0, tr0 = combos[0]
+                    tr1, ajustes_feitos = _aplicar_ajustes(tr0, palavras, pedidos, vel)
+                    combos = [(r0, h0, c0, tr1)] + list(combos[1:])
+                    print("ajustes pedidos aplicados:", ajustes_feitos)
+                except Exception as e:
+                    print("ajustes pedidos não aplicados:", e)
             and_.fase("montagem", esperado_s=5)
             run_original, versao_pc_original = editor.run, editor.versao_pc
             editor.versao_pc = lambda *a, **k: None   # a cópia "para o PC" não é usada aqui (só se passar do limite)
