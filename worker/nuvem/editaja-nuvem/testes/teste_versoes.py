@@ -129,7 +129,8 @@ confere(f"IMG 0008: {len(meio)} ganchos do meio, nenhum é tentativa de gancho n
 confere("gancho do meio nunca é continuação da frase anterior ('...e agora a' + 'minha última comprinha')",
         all(not x["texto"].lower().startswith("minha última") for x in meio))
 confere_versoes("IMG 0008 com ganchos do meio da IA", combos, hooks, ctas)
-confere(f"IMG 0008: (2 ganchos + {len(meio)} do meio) x 2 CTAs ({len(combos)} versões)", len(combos) == (2 + len(meio)) * 2)
+confere(f"IMG 0008: 2 ganchos x 2 CTAs + 1 versão por gancho do meio ({len(combos)} versões)",
+        len(combos) == 2 * 2 + len(meio))
 
 # as listas que ficaram gravadas nas 10 versões de 09/12 (com os tempos antigos): refazer qualquer uma já sai certo
 ANTIGAS = {"automatico": False, "modo": "todas",
@@ -142,8 +143,16 @@ ANTIGAS = {"automatico": False, "modo": "todas",
            "ctas": [{"s": 150.055, "e": 156.835, "texto": TR["frases"][15]["texto"]},
                     {"s": 164.169, "e": 176.889, "texto": TR["frases"][16]["texto"] + " " + TR["frases"][17]["texto"]}]}
 combos, hooks, ctas = M._combinacoes(PLANO, FRASES, ANTIGAS, DUR)
-confere(f"versões antigas refeitas: mesmas 10 combinações ({len(combos)})", len(combos) == 10)
-for rot, hi, ci, tr in combos:
+confere(f"versões antigas: 2 ganchos x 2 CTAs + 3 do meio = 7 ({len(combos)})", len(combos) == 7)
+# refazer cada uma das 10 versões que já existem (cada gancho do meio com cada CTA): sai a combinação DELA
+refeitas = []
+for hi_ in range(5):
+    for ci_ in range(2):
+        cb, hooks, ctas = M._combinacoes(PLANO, FRASES, ANTIGAS, DUR, alvo=(hi_, ci_))
+        confere(f"refazer versão antiga gancho {hi_ + 1} + CTA {ci_ + 1}: sai exatamente ela",
+                len(cb) == 1 and cb[0][1] == hi_ and cb[0][2] == ci_)
+        refeitas += cb
+for rot, hi, ci, tr in refeitas:
     confere(f"versões antigas [{rot}]: sem 'sorte sua' e com 1 CTA só",
             conta(tr, "sorte sua") == 0 and conta(tr, "não trabalha com muito estoque") == 1)
     confere(f"versões antigas [{rot}]: gancho 'Me desculpa' inteiro, sem pedaço solto",

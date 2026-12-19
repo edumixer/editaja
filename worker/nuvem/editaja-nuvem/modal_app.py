@@ -1192,7 +1192,7 @@ def _resolver(frases, lista):
     return out
 
 
-def _combinacoes(plano, frases, comb, duracao, deteccao=None, meio=0, surpresas=(), produto=""):
+def _combinacoes(plano, frases, comb, duracao, deteccao=None, meio=0, surpresas=(), produto="", alvo=None):
     """Devolve ([(rotulo, hook_idx, cta_idx, trechos)], hooks, ctas). Sem ganchos/CTAs múltiplos, só o vídeo normal.
     meio = quantas versões a mais abrindo com trechos fortes do meio (ganchos do meio); 0 = desligado.
     Ordem de cada versão: GANCHO (abre) + CORPO + CTA (fecha). O corpo é só o que está entre a zona de ganchos e a
@@ -1235,13 +1235,27 @@ def _combinacoes(plano, frases, comb, duracao, deteccao=None, meio=0, surpresas=
         if not hooks and not ctas or dur(tr) >= dur(plano["trechos"]) - 0.3 or dur(tr) < 0.5 * dur(plano["trechos"]):
             return [(None, None, None, plano["trechos"])], hooks, ctas
         return [(None, None, None, _limpos(tr))], hooks, ctas
-    hs, cs = list(enumerate(hooks)) or [(None, None)], list(enumerate(ctas)) or [(None, None)]
-    if _modo_combinacoes(comb, len(hs), len(cs)) == "pares":
+    todos_h = list(enumerate(hooks))
+    hs = [x for x in todos_h if not x[1].get("meio")] or [(None, None)]
+    ms = [x for x in todos_h if x[1].get("meio")]
+    cs = list(enumerate(ctas)) or [(None, None)]
+    if alvo is not None:
+        # refazendo UMA versão (recusada na Aprovação): exatamente o gancho e a CTA dela, seja qual for a regra
+        hi, ci = alvo
+        h_a = next((x for x in todos_h if x[0] == hi), (None, None))
+        c_a = next((x for x in cs if x[0] == ci), cs[0])
+        pares = [(h_a, c_a)]
+    elif _modo_combinacoes(comb, len(hs), len(cs)) == "pares":
         # cada gancho e cada CTA aparecem pelo menos uma vez: 9 ganchos x 9 CTAs = 9 vídeos (G1+C1, G2+C2...)
         n = max(len(hs), len(cs))
         pares = [(hs[k % len(hs)], cs[k % len(cs)]) for k in range(n)]
     else:   # todas as combinações: 9 x 9 = 81 vídeos
         pares = [(a, b) for a in hs for b in cs]
+    if alvo is None:
+        # ganchos do meio: UMA versão por gancho do meio, revezando a CTA (relato da Natana 19/12, IMG 0008: "gerou
+        # vídeos repetidos"; antes cada gancho do meio ia com TODAS as CTAs e "Gancho do meio 1 + CTA 1/2/3" e
+        # "Gancho do meio 2 + CTA 1/2/3" eram a mesma apresentação inteira com só a abertura ou o fim trocado)
+        pares += [(m, cs[k % len(cs)]) for k, m in enumerate(ms)]
     saida = []
     for (i, h), (j, c) in pares:
         rem = plano.get("removidos") or []
@@ -1254,8 +1268,30 @@ def _combinacoes(plano, frases, comb, duracao, deteccao=None, meio=0, surpresas=
         elif h and len(hooks) > 1:
             nome_h = f"Gancho {sum(1 for x in hooks[:i + 1] if not x.get('meio'))}"
         rot = " + ".join(x for x in (nome_h, f"CTA {j + 1}" if c and len(ctas) > 1 else "") if x)
+        if any(_quase_igual(tr, o[3]) for o in saida):
+            print("versão igual a outra, não sai:", rot)
+            continue                       # nunca duas versões iguais (ou quase) na Aprovação
         saida.append((rot, i, j, tr))
     return saida, hooks, ctas
+
+
+def _quase_igual(a, b, tol=1.5):
+    """Duas versões com (quase) os mesmos trechos do bruto, na mesma ordem: diferença menor que tol segundos."""
+    def tempo(xs):
+        return sum(t["e"] - t["s"] for t in xs)
+    if abs(tempo(a) - tempo(b)) > tol:
+        return False
+    # o que uma tem e a outra não (por tempo do bruto)
+    def sobra(xs, ys):
+        tot = 0.0
+        for t in xs:
+            cob = sum(max(0.0, min(t["e"], u["e"]) - max(t["s"], u["s"])) for u in ys)
+            tot += max(0.0, (t["e"] - t["s"]) - cob)
+        return tot
+    if sobra(a, b) + sobra(b, a) > tol:
+        return False
+    # mesma abertura: os primeiros segundos vêm do mesmo lugar do bruto
+    return abs(a[0]["s"] - b[0]["s"]) < 0.5 if a and b else True
 
 
 # ---------------------------------------------------------------- PEDIR AJUSTE (relato da Natana, 19/12)
@@ -1583,7 +1619,8 @@ def editar(video_id: str):
             combos, ganchos, _ctas = _combinacoes(plano, frases, v.get("combinacoes") or opcoes.get("combinacoes"),
                                                   plano["duracao_original"], v.get("deteccao"), meio=min(n_meio, 6),
                                                   surpresas=plano.get("momentos_surpresa") or (),
-                                                  produto=produto.get("nome") or v.get("produto") or "")
+                                                  produto=produto.get("nome") or v.get("produto") or "",
+                                                  alvo=(v.get("hook_idx"), v.get("cta_idx")) if v.get("origem_id") else None)
             # headline automática: cada versão usa o SEU gancho falado (não o primeiro da gravação)
             hl_auto = (modo == "auto" and v.get("headline_ativa") is not False
                        and not (v.get("headline") or hl.get("texto") or "").strip())
