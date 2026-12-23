@@ -57,6 +57,19 @@ def _conferir(trechos, palavras_bruto, palavras_final):
     return sorted(set(prob))
 
 
+def _fora(trechos, frases, palavras_bruto):
+    """Frases do bruto (4+ palavras) que NÃO entraram na versão: tentativas tiradas ou fala boa perdida (ler)."""
+    out = []
+    for f in frases:
+        ws = [w for w in palavras_bruto if f["s"] - 0.05 <= (w["s"] + w["e"]) / 2 <= f["e"] + 0.05 and _n(w["w"])]
+        if len(ws) < 4:
+            continue
+        dentro = sum(1 for w in ws if any(t["s"] <= (w["s"] + w["e"]) / 2 < t["e"] for t in trechos))
+        if dentro < 0.6 * len(ws):
+            out.append(f"{f['s']:.1f}s {f['texto']}")
+    return out
+
+
 @app.function(secrets=M.segredos, cpu=8.0, memory=8192, timeout=60 * 60)
 def ensaio(origem: str, modos: list, sem_video: bool = False):
     sys.path.insert(0, "/editor")
@@ -131,7 +144,8 @@ def ensaio(origem: str, modos: list, sem_video: bool = False):
                     duracao = editor.duration(saida)
                 res["versoes"].append({"rotulo": rot or "única", "trechos": [[round(t["s"], 2), round(t["e"], 2)] for t in trechos],
                                        "duracao": duracao, "palavras_final": final,
-                                       "problemas": _conferir(trechos, pb, final)})
+                                       "problemas": _conferir(trechos, pb, final),
+                                       "fora": _fora(trechos, frases, pb)})
             res["versoes_iguais"] = iguais
             out["modos"][modo] = res
     return out
@@ -152,5 +166,6 @@ def main(origem: str, modos: str = "on3,off3,off0", sem_video: bool = False):
               f"versões iguais: {res['versoes_iguais'] or 'nenhuma'}")
         for x in res["versoes"]:
             print(f"--- {x['rotulo']} ({x['duracao']:.1f}s) problemas: {x['problemas'] or 'nenhum'}")
+            print("    frases do bruto fora do vídeo: " + (" | ".join(x["fora"]) or "nenhuma"))
             print("    " + " ".join(w[0] for w in x["palavras_final"]))
     print(f"\nguardado em _tmp_diag: envio-{origem}")
