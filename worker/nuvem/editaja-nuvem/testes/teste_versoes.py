@@ -47,6 +47,10 @@ def texto(tr):
     return " ".join(t["texto"] for t in tr)
 
 
+def dur(tr):
+    return sum(t["e"] - t["s"] for t in tr)
+
+
 def conta(tr, trecho):
     return texto(tr).lower().count(trecho.lower())
 
@@ -164,9 +168,12 @@ with mock.patch.object(M, "_detectar_hooks_ctas", lambda fr, d: (_ach(_h4), _ach
     combos, hooks, ctas = M._combinacoes(PLANO4, FRASES4, {"automatico": False, "hooks": [], "ctas": []}, DUR4, meio=0)
 tr = combos[0][3]
 confere(f"IMG 4954 opção desmarcada: 1 vídeo ({len(combos)})", len(combos) == 1)
-confere("IMG 4954 opção desmarcada: nenhuma abertura/chamada diferente é cortada",
-        all(conta(tr, x) >= 1 for x in ("que loucura é essa", "espumando pela boca", "chegou muito rápido", "nem questiona",
-                                        "detalhes no prateado", "vive esgotado")))
+confere(f"IMG 4954 opção desmarcada (5 aberturas e 5 chamadas = várias versões gravadas): 1 abertura e 1 chamada, "
+        f"a última de cada ({dur(tr):.0f}s)",
+        conta(tr, "espumando pela boca") == 1 and conta(tr, "que loucura é essa") == 0 and conta(tr, "nem questiona") == 1
+        and conta(tr, "chegou muito rápido") == 0 and 50 < dur(tr) < 90)
+confere("IMG 4954 opção desmarcada: a apresentação inteira está lá",
+        all(conta(tr, x) >= 1 for x in ("detalhes no prateado", "vive esgotado", "case para você proteger")))
 confere("IMG 4954 opção desmarcada: nenhum pedaço do bruto toca 2 vezes",
         all(min(a["e"], b["e"]) - max(a["s"], b["s"]) <= 0.01 for n_, a in enumerate(tr) for b in tr[n_ + 1:]))
 
@@ -290,8 +297,12 @@ for meio_ in (0, 3):
         confere(f"{r}: 'se estiver aparecendo' 1x e 'tá tão barato' 1x", f.count("se estiver aparecendo") == 1 and f.count("tá tão barato") == 1)
     if meio_:
         confere(f"IMG 0007 real desmarcada meio=3: versões com gancho do meio ({len(combos)})", len(combos) >= 2)
+        for rot, hi, ci, tr in combos[1:]:
+            f = " ".join(w["w"] for t in tr for w in TR7["palavras"] if t["s"] <= (w["s"] + w["e"]) / 2 < t["e"]).lower()
+            confere(f"IMG 0007 [{rot}]: o gancho do meio abre no lugar da abertura (sem 'Falso e falso' / 'Eu tenho várias')",
+                    "falso e falso" not in f and "eu tenho várias" not in f and "apresentação" not in f)
         # refazer uma versão do meio (as filhas guardam o corte): sai a mesma
-        fixas = {"automatico": False, "modo": "todas", "unico": True, "tirar": hooks[0].get("tirar"),
+        fixas = {"automatico": False, "modo": "todas", "unico": True, "tirar": hooks[0].get("tirar"), "abertura": hooks[0].get("abertura"),
                  "hooks": [{"s": x["s"], "e": x["e"], "texto": x["texto"], **({"meio": True} if x.get("meio") else {})} for x in hooks],
                  "ctas": [{"s": x["s"], "e": x["e"], "texto": x["texto"]} for x in ctas]}
         for rot, hi, ci, tr in combos:

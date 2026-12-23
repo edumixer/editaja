@@ -1221,8 +1221,11 @@ def _combinacoes_unico(plano, frases, comb, duracao, deteccao=None, meio=0, surp
     Ganchos do meio (meio > 0) continuam: cada um abre uma versão e sai do lugar dele."""
     comb = comb or {}
     comuns = _radicais_comuns(frases)
+    varias = False
     if comb.get("unico") and comb.get("tirar") is not None:      # refazendo uma versão: o mesmo corte de antes
         tirar = [(a, b) for a, b in comb["tirar"]]
+        abertura = comb.get("abertura")
+        varias = True                                            # o corte já foi conferido na 1ª vez
         hooks = [h for h in _resolver(frases, comb.get("hooks")) if not h.get("meio")]
         ctas = _resolver(frases, comb.get("ctas"))
     else:
@@ -1240,7 +1243,15 @@ def _combinacoes_unico(plano, frases, comb, duracao, deteccao=None, meio=0, surp
             antes = [f["e"] for f in frases if f["e"] <= t + 0.05]
             return max(t - FOLGA_INI, (max(antes) + 0.03) if antes else 0.0)
 
-        def tentativas(zona):
+        def _g4(t):
+            tk = _toks(t)
+            return {tuple(tk[i:i + 4]) for i in range(len(tk) - 3)}
+        g4_corpo = set()
+        for f in frases:
+            if not any(z["s"] - 0.05 <= f["s"] and f["e"] <= z["e"] + 0.05 for z in zona_g + zona_c):
+                g4_corpo |= _g4(f["texto"])
+
+        def tentativas(zona, min_g4):
             """Fala da zona que ela grava de novo depois (mesma ideia ou começando igual): sai do começo dela até o
             começo da regravação, com o que estiver no meio (a tentativa velha inteira, como na regra 1j)."""
             xs = sorted({(round(x["s"], 2), round(x["e"], 2)): x for x in zona}.values(), key=lambda x: x["s"])
@@ -1251,17 +1262,37 @@ def _combinacoes_unico(plano, frases, comb, duracao, deteccao=None, meio=0, surp
                     if y["s"] < x["e"] - 0.05:
                         continue
                     ty = _toks(y["texto"])
-                    if _mesma_ideia(x["texto"], y["texto"], comuns) or (len(tx) >= 4 and len(ty) >= 4 and tx[:3] == ty[:3]):
+                    # mesma ideia, começa igual, ou repete um pedaço de 4 palavras que o corpo não tem ("que loucura é
+                    # essa", "que bom que eles conseguiram"): é a mesma fala gravada de novo
+                    if (_mesma_ideia(x["texto"], y["texto"], comuns) or (len(tx) >= 4 and len(ty) >= 4 and tx[:3] == ty[:3])
+                            or len((_g4(x["texto"]) & _g4(y["texto"])) - g4_corpo) >= min_g4):
                         out.append((round(silencio_antes(x["s"]), 3), round(silencio_antes(y["s"]), 3)))
                         break
             return out
-        tirar = tentativas(zona_g) + tentativas(zona_c)
+        # na chamada, frase como "a sua cor favorita" volta de propósito ("escolher a sua cor favorita... antes que a sua
+        # cor favorita esgote"): lá só conta repetição de 5+ palavras seguidas
+        tirar = tentativas(zona_g, 1) + tentativas(zona_c, 2)
+        # 4+ aberturas (ou 4+ chamadas) diferentes gravadas em sequência é gravação de VÁRIAS versões (IMG 4954: 7
+        # aberturas e 5 chamadas, o vídeo saía com 132 s). Com a opção desmarcada sai um vídeo só: fica a última de
+        # cada. Com até 3 (IMG 0007: "Falso e falso..." + "Eu tenho várias coisas..." + "Tá tão barato...") é uma
+        # abertura falada em partes e fica inteira.
+        varias = len(hooks) >= 4 or len(ctas) >= 4
+        if len(hooks) >= 4:
+            hs = sorted(hooks, key=lambda x: x["s"])
+            tirar.append((round(silencio_antes(hs[0]["s"]), 3), round(silencio_antes(hs[-1]["s"]), 3)))
+        if len(ctas) >= 4:
+            cs = sorted(ctas, key=lambda x: x["s"])
+            tirar.append((round(silencio_antes(min(cs[0]["s"], ini_c or cs[0]["s"])), 3), round(silencio_antes(cs[-1]["s"]), 3)))
         dentro = lambda x: any(a - 0.05 <= x["s"] and x["e"] <= b + 0.05 for a, b in tirar)
+        # onde acaba a abertura dela (todas as partes): a versão com gancho do meio abre com ele no lugar disso
+        prox = [f["s"] for f in frases if fim_g and f["s"] >= fim_g - 0.05]
+        abertura = round(silencio_antes(min(prox)), 3) if hooks and prox else None
         hooks = [h for h in hooks if not dentro(h)][:1]
         ctas = [c for c in ctas if not dentro(c)][-1:]
     video = _subtrair(plano["trechos"], tirar)
     dur = lambda xs: sum(t["e"] - t["s"] for t in xs)
-    if dur(video) < 0.5 * dur(plano["trechos"]):          # trava: nunca apaga mais da metade da fala
+    # trava: nunca apaga mais da metade da fala (gravação de várias versões: até 70%, é o que as outras versões levam)
+    if dur(video) < (0.3 if varias else 0.5) * dur(plano["trechos"]):
         video, tirar = [dict(t) for t in plano["trechos"]], []
     for t in video:
         t["_parte"] = "corpo"
@@ -1273,12 +1304,14 @@ def _combinacoes_unico(plano, frases, comb, duracao, deteccao=None, meio=0, surp
         meios = [m for m in meios if not any(a - 0.05 <= m["s"] and m["e"] <= b + 0.05 for a, b in tirar)]
     todos = hooks + [dict(m, meio=True) for m in meios]
     if todos:
-        todos[0] = dict(todos[0], tirar=[list(x) for x in tirar])   # vai junto nas versões filhas (refazer igual)
+        todos[0] = dict(todos[0], tirar=[list(x) for x in tirar], abertura=abertura)   # vai junto nas filhas (refazer igual)
     rem = plano.get("removidos") or []
     saida = [("Gancho 1" if meios else None, 0 if hooks else None, 0 if ctas else None, _limpos(video))]
     for k, m in enumerate(meios):
         i = len(hooks) + k
-        tr = _faixa(plano["trechos"], m, duracao, rem, frases) + _sem_o_gancho_do_meio(video, m, frases)
+        # gancho do meio ABRE a versão no lugar da abertura (igual à opção marcada): sem "Falso e falso..." depois dele
+        resto = _subtrair(video, [(0.0, abertura)]) if abertura and abertura < m["s"] else video
+        tr = _faixa(plano["trechos"], m, duracao, rem, frases) + _sem_o_gancho_do_meio(resto, m, frases)
         saida.append((f"Gancho do meio {k + 1}", i, 0 if ctas else None, _limpos(tr)))
     if alvo is not None:
         hi = alvo[0]
@@ -1560,7 +1593,8 @@ def _versoes_em_paralelo(db, v, combos, hooks, ctas, produto_id):
     modo = _modo_combinacoes(v.get("combinacoes") or (v.get("opcoes") or {}).get("combinacoes"),
                              max(1, len(hooks)), max(1, len(ctas)))
     tirar = next((x.get("tirar") for x in hooks if x.get("tirar") is not None), None)
-    fixas = {"automatico": False, "modo": modo, **({"unico": True, "tirar": tirar} if tirar is not None else {}),
+    abertura = next((x.get("abertura") for x in hooks if x.get("tirar") is not None), None)
+    fixas = {"automatico": False, "modo": modo, **({"unico": True, "tirar": tirar, "abertura": abertura} if tirar is not None else {}),
              "hooks": [{"id": f"h{i + 1}", "texto": x["texto"], "s": x["s"], "e": x["e"], **({"meio": True} if x.get("meio") else {})}
                        for i, x in enumerate(hooks)],
              "ctas": [{"id": f"c{i + 1}", "texto": x["texto"], "s": x["s"], "e": x["e"]} for i, x in enumerate(ctas)]}
