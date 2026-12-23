@@ -2,6 +2,7 @@
 (execução avulsa do Modal, não é deploy; não cria versões na fila dela):
 
     .venv\\Scripts\\python -m modal run testes/ensaio_envio.py --origem <id do vídeo original> --modos "on3,off3,off0"
+    (bruto já apagado: --sem-video, usa a transcrição guardada e confere só pelos tempos, sem exportar)
 
 modo = on/off (opção "tem mais ganchos e CTAs / identificar sozinho" marcada ou não) + número de ganchos do meio
 (0 = desligado). Para cada modo faz o que o editor faz num envio novo (transcreve o bruto sem cache, plano, ganchos e
@@ -57,7 +58,7 @@ def _conferir(trechos, palavras_bruto, palavras_final):
 
 
 @app.function(secrets=M.segredos, cpu=8.0, memory=8192, timeout=60 * 60)
-def ensaio(origem: str, modos: list):
+def ensaio(origem: str, modos: list, sem_video: bool = False):
     sys.path.insert(0, "/editor")
     import editor
     db = M._db()
@@ -72,11 +73,33 @@ def ensaio(origem: str, modos: list):
     out = {"origem": origem, "titulo": v["titulo"], "modos": {}}
     with tempfile.TemporaryDirectory() as tmp:
         bruto = os.path.join(tmp, "bruto" + (pathlib.Path(v["bruto_path"]).suffix or ".mp4"))
-        M._baixar_video(db, "brutos", v["bruto_path"], bruto)
-        editor.transcribe(bruto, dicas=M._dicas_transcricao(db, v))
-        tr = json.load(open(editor.paths(bruto)[0]))
-        palavras, removidos, frases = editor.limpar(tr)
-        editor.plan(bruto)
+        if sem_video:
+            # o bruto já foi apagado (autoexclusão de 3 dias): usa a transcrição guardada no Storage e não exporta;
+            # as conferências são feitas pelo tempo das palavras do bruto em cada trecho de cada versão
+            from unittest import mock
+            pasta = pathlib.PurePosixPath(v["bruto_path"].removeprefix("r2:")).parent
+            tr = None
+            for nome in ("transcricao-v4.json", "transcricao-v3.json"):
+                try:
+                    tr = json.loads(db.storage.from_("brutos").download(str(pasta / nome)))
+                    out["transcricao_usada"] = nome
+                    break
+                except Exception:
+                    pass
+            if tr is None:
+                raise RuntimeError("sem transcrição guardada para " + origem)
+            json.dump(tr, open(editor.paths(bruto)[0], "w"))
+            dur_b = float(v.get("duracao_bruto") or max(w["e"] for w in tr["palavras"]) + 1.0)
+            with mock.patch.object(editor, "duration", lambda x: dur_b), mock.patch.object(editor, "detect_capa", lambda x: None), \
+                    mock.patch.object(editor, "detectar_surpresas", lambda x, f: []):
+                palavras, removidos, frases = editor.limpar(tr)
+                editor.plan(bruto)
+        else:
+            M._baixar_video(db, "brutos", v["bruto_path"], bruto)
+            editor.transcribe(bruto, dicas=M._dicas_transcricao(db, v))
+            tr = json.load(open(editor.paths(bruto)[0]))
+            palavras, removidos, frases = editor.limpar(tr)
+            editor.plan(bruto)
         plano0 = json.load(open(editor.paths(bruto)[1]))
         vel = 1.1
         plano0["velocidade"] = vel
@@ -95,14 +118,19 @@ def ensaio(origem: str, modos: list):
                    "ctas": [[round(c["s"], 2), round(c["e"], 2), c["texto"]] for c in ctas], "versoes": []}
             iguais = [f"{a[0]} = {b[0]}" for i, a in enumerate(combos) for b in combos[i + 1:] if M._quase_igual(a[3], b[3])]
             for k, (rot, hi, ci, trechos) in enumerate(combos):
-                p = dict(plano0, trechos=trechos, sobreposicoes=[])
-                json.dump(p, open(editor.paths(bruto)[1], "w"), ensure_ascii=False, indent=1)
-                saida = os.path.join(tmp, f"{modo}_{k + 1}.mp4")
-                editor.render(bruto, saida)
-                editor.transcribe(saida)
-                final = _pal(json.load(open(editor.paths(saida)[0])).get("palavras"))
+                if sem_video:   # a fala da versão = as palavras do bruto que tocam em cada trecho, na ordem
+                    final = [[w["w"], 0, 0, 1.0] for t in trechos for w in pb if t["s"] <= (w["s"] + w["e"]) / 2 < t["e"]]
+                    duracao = sum(t["e"] - t["s"] for t in trechos) / vel + 0.1
+                else:
+                    p = dict(plano0, trechos=trechos, sobreposicoes=[])
+                    json.dump(p, open(editor.paths(bruto)[1], "w"), ensure_ascii=False, indent=1)
+                    saida = os.path.join(tmp, f"{modo}_{k + 1}.mp4")
+                    editor.render(bruto, saida)
+                    editor.transcribe(saida)
+                    final = _pal(json.load(open(editor.paths(saida)[0])).get("palavras"))
+                    duracao = editor.duration(saida)
                 res["versoes"].append({"rotulo": rot or "única", "trechos": [[round(t["s"], 2), round(t["e"], 2)] for t in trechos],
-                                       "duracao": editor.duration(saida), "palavras_final": final,
+                                       "duracao": duracao, "palavras_final": final,
                                        "problemas": _conferir(trechos, pb, final)})
             res["versoes_iguais"] = iguais
             out["modos"][modo] = res
@@ -115,8 +143,8 @@ def salvar(nome: str, dado: dict):
 
 
 @app.local_entrypoint()
-def main(origem: str, modos: str = "on3,off3,off0"):
-    r = ensaio.remote(origem, [x.strip() for x in modos.split(",") if x.strip()])
+def main(origem: str, modos: str = "on3,off3,off0", sem_video: bool = False):
+    r = ensaio.remote(origem, [x.strip() for x in modos.split(",") if x.strip()], sem_video)
     salvar.remote(f"envio-{origem}", r)
     print(f"\n######## {r['titulo']}")
     for modo, res in r["modos"].items():
