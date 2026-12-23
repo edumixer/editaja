@@ -79,7 +79,7 @@ def ensaio(origem: str, modos: list, sem_video: bool = False):
             from unittest import mock
             pasta = pathlib.PurePosixPath(v["bruto_path"].removeprefix("r2:")).parent
             tr = None
-            for nome in ("transcricao-v4.json", "transcricao-v3.json"):
+            for nome in ("transcricao-v4.json", "transcricao-v3.json", "transcricao.json"):
                 try:
                     tr = json.loads(db.storage.from_("brutos").download(str(pasta / nome)))
                     out["transcricao_usada"] = nome
