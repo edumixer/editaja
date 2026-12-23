@@ -1192,6 +1192,24 @@ def _resolver(frases, lista):
     return out
 
 
+def _ultima_tentativa_inteira(lista, pausa=2.5):
+    """Opção desmarcada: fica a ÚLTIMA tentativa (do gancho ou da CTA). Mas o detector às vezes parte UMA fala em
+    pedaços (IMG 0012, 23/12: "Essa cor aqui... vou deixar no carrinho laranja... Tem várias amigas..." [2,2 s]
+    "Já garante o seu antes que a sua cor favorita esgote." virou 2 CTAs, e ficar só com a última apagava fala boa).
+    Quando a última é só um fechamento curto (até 4 s) colado na anterior (pausa curta) e não recomeça do mesmo
+    jeito, é a mesma fala: vai junto. Tentativa longa depois de outra (IMG 4954: "Precinho baixo..." e depois "Tem
+    coisa que a gente nem questiona...") continua sendo tentativa nova: fica só a última."""
+    if not lista:
+        return []
+    xs = sorted(lista, key=lambda x: x["s"])
+    ini = lambda x: _sem_acento(x.get("texto") or "").lower().split()[:2]
+    k = len(xs) - 1
+    while k > 0 and xs[k]["e"] - xs[k]["s"] <= 4.0 and xs[k]["s"] - xs[k - 1]["e"] < pausa and ini(xs[k - 1]) != ini(xs[k]):
+        k -= 1
+    g = xs[k:]
+    return [dict(g[-1], s=g[0]["s"], e=g[-1]["e"], texto=" ".join(x.get("texto", "") for x in g).strip())]
+
+
 def _combinacoes(plano, frases, comb, duracao, deteccao=None, meio=0, surpresas=(), produto="", alvo=None):
     """Devolve ([(rotulo, hook_idx, cta_idx, trechos)], hooks, ctas). Sem ganchos/CTAs múltiplos, só o vídeo normal.
     meio = quantas versões a mais abrindo com trechos fortes do meio (ganchos do meio); 0 = desligado.
@@ -1210,8 +1228,8 @@ def _combinacoes(plano, frases, comb, duracao, deteccao=None, meio=0, surpresas=
             hooks, ctas, _ = _detectar_hooks_ctas(frases, duracao)
         hooks, ctas = _normalizar(frases, hooks, ctas, duracao)
         if unico:
-            hooks = [h for h in hooks if not h.get("meio")][-1:]
-            ctas = ctas[-1:]
+            hooks = _ultima_tentativa_inteira([h for h in hooks if not h.get("meio")])
+            ctas = _ultima_tentativa_inteira(ctas)
     else:
         hooks, ctas = _resolver(frases, comb.get("hooks")), _resolver(frases, comb.get("ctas"))
     comuns = _radicais_comuns(frases)

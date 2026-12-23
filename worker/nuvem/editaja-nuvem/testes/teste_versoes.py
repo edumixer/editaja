@@ -229,6 +229,28 @@ def montar(falas, comb=None, meio=0):
     return M._combinacoes(plano, fr, comb or {"automatico": True, "modo": "todas"}, dur, meio=meio)
 
 
+# IMG 0012 (ensaio de 23/12): o detector partiu a CTA em 2 pedaços colados; com a opção desmarcada, ficar só com o
+# último apagava "Essa cor aqui que eu escolhi... Tem várias amigas relatando..." (fala boa)
+F12 = [(0, "Dessa vez, quem esperou se deu melhor, porque esse óculos está no melhor preço aqui no carrinho laranja."),
+       (1.0, "Eu sou fã da marca, eles entregam muita qualidade por um precinho muito justo."),
+       (0.8, "Esse modelo é o modelo coringa, combina muito bem com qualquer formato de rosto."),
+       (0.9, "Amo os detalhes, ele é bem delicado e bem leve também."),
+       (2.0, "Essa cor aqui que eu escolhi é a cor chá, então vou deixar no carrinho laranja pra você escolher a sua cor favorita."),
+       (0.3, "Tem várias amigas relatando que levaram mais de uma cor porque tá valendo muito a pena."),
+       (2.2, "Já garante o seu antes que a sua cor favorita esgote.")]
+TR12 = {"versao": 3, "palavras": palavras(F12)}
+DUR12 = TR12["palavras"][-1]["e"] + 1.0
+PLANO12 = plano_de(TR12, DUR12)
+_, _, FR12 = ed.limpar(TR12)
+_pega = lambda ini: [f for f in FR12 if f["texto"].startswith(ini)][0]
+_cta_a, _cta_b, _cta_c = _pega("Essa cor"), _pega("Tem várias"), _pega("Já garante")
+with mock.patch.object(M, "_detectar_hooks_ctas", lambda fr, d: (
+        [dict(FR12[0])], [{"s": _cta_a["s"], "e": _cta_b["e"], "texto": _cta_a["texto"] + " " + _cta_b["texto"]}, dict(_cta_c)], "ia")):
+    combos, hooks, ctas = M._combinacoes(PLANO12, FR12, {"automatico": False, "hooks": [], "ctas": []}, DUR12, meio=0)
+tr = combos[0][3]
+confere(f"IMG 0012 opção desmarcada: CTA partida em 2 pedaços fica INTEIRA ({texto(tr)[-160:]})",
+        len(combos) == 1 and conta(tr, "essa cor aqui") == 1 and conta(tr, "várias amigas") == 1 and conta(tr, "já garante") == 1)
+
 GANCHOS = [(0, "Gente, esse sérum deixou minha pele lisinha em uma semana."),
            (6.0, "Você não vai acreditar no que esse sérum fez com a minha pele."),
            (6.0, "Gente, esse sérum deixou a minha pele lisinha e iluminada em sete dias.")]   # refez o 1º
