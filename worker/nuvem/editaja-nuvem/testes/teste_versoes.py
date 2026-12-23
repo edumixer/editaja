@@ -149,8 +149,8 @@ for meio_ in (0, 3):
                 all(conta(tr, x) == 1 for x in ("case de couro", "proteção contra raios", "modelo coringa",
                                                 "ainda assim ficou perfeito", "última comprinha")))
 
-# IMG 4954 com a opção desmarcada (ensaio de 23/12 com a IA achando 6 aberturas e 5 chamadas): ficava o vídeo
-# INTEIRO de 132 s com todas as tentativas, porque a trava "não pode cair para menos da metade" desistia
+# IMG 4954 com a opção desmarcada: ela gravou 5 aberturas DIFERENTES e 5 chamadas DIFERENTES (nenhuma repete a
+# ideia de outra). Desmarcada = "não invente versões": sai o vídeo dela inteiro, na ordem, sem cortar fala boa
 TR4 = json.load(open(AQUI / "casos" / "img4954_transcricao.json", encoding="utf-8"))
 DUR4 = 233.0
 PLANO4 = plano_de(TR4, DUR4)
@@ -163,16 +163,12 @@ def _ach(lista):
 with mock.patch.object(M, "_detectar_hooks_ctas", lambda fr, d: (_ach(_h4), _ach(_c4), "ia")):
     combos, hooks, ctas = M._combinacoes(PLANO4, FRASES4, {"automatico": False, "hooks": [], "ctas": []}, DUR4, meio=0)
 tr = combos[0][3]
-dur_v = sum(t["e"] - t["s"] for t in tr)
-dur_t = sum(t["e"] - t["s"] for t in PLANO4["trechos"])
 confere(f"IMG 4954 opção desmarcada: 1 vídeo ({len(combos)})", len(combos) == 1)
-confere(f"IMG 4954 opção desmarcada: tirou as tentativas ({dur_v:.0f}s de {dur_t:.0f}s)", dur_v < 0.7 * dur_t)
-confere("IMG 4954 opção desmarcada: 1 abertura só (a última)",
-        conta(tr, "que loucura é essa") == 0 and conta(tr, "espumando pela boca") == 1)
-confere("IMG 4954 opção desmarcada: 1 chamada só (a última)",
-        conta(tr, "chegou muito rápido") == 0 and conta(tr, "dá até medo") == 0 and conta(tr, "nem questiona") == 1)
-confere("IMG 4954 opção desmarcada: a apresentação inteira está lá",
-        all(conta(tr, x) >= 1 for x in ("detalhes no prateado", "vive esgotado")))
+confere("IMG 4954 opção desmarcada: nenhuma abertura/chamada diferente é cortada",
+        all(conta(tr, x) >= 1 for x in ("que loucura é essa", "espumando pela boca", "chegou muito rápido", "nem questiona",
+                                        "detalhes no prateado", "vive esgotado")))
+confere("IMG 4954 opção desmarcada: nenhum pedaço do bruto toca 2 vezes",
+        all(min(a["e"], b["e"]) - max(a["s"], b["s"]) <= 0.01 for n_, a in enumerate(tr) for b in tr[n_ + 1:]))
 
 # as listas que ficaram gravadas nas 10 versões de 09/12 (com os tempos antigos): refazer qualquer uma já sai certo
 ANTIGAS = {"automatico": False, "modo": "todas",
@@ -250,6 +246,57 @@ with mock.patch.object(M, "_detectar_hooks_ctas", lambda fr, d: (
 tr = combos[0][3]
 confere(f"IMG 0012 opção desmarcada: CTA partida em 2 pedaços fica INTEIRA ({texto(tr)[-160:]})",
         len(combos) == 1 and conta(tr, "essa cor aqui") == 1 and conta(tr, "várias amigas") == 1 and conta(tr, "já garante") == 1)
+
+# IMG 0012 de verdade (transcrição do bruto, ensaio de 23/12): a IA marcou só "Já garante o seu antes que a sua cor
+# favorita esgote." como CTA, e a zona de CTAs engolia a fala boa colada antes dela, em TODAS as versões
+TR12r = json.load(open(AQUI / "casos" / "img0012_transcricao.json", encoding="utf-8"))
+DUR12r = 80.5
+PLANO12r = plano_de(TR12r, DUR12r)
+_, _, FR12r = ed.limpar(TR12r)
+_h12 = [dict(f) for f in FR12r if f["texto"].startswith("Dessa vez")]
+_c12 = [dict(f) for f in FR12r if f["texto"].startswith("Já garante o seu")]
+for comb in ({"automatico": True}, {"automatico": False, "hooks": [], "ctas": []}):
+    with mock.patch.object(M, "_detectar_hooks_ctas", lambda fr, d: ([dict(x) for x in _h12], [dict(x) for x in _c12], "ia")):
+        combos, hooks, ctas = M._combinacoes(PLANO12r, FR12r, comb, DUR12r, meio=0)
+    for rot, hi, ci, tr in combos:
+        f = " ".join(w["w"] for t in tr for w in TR12r["palavras"] if t["s"] <= (w["s"] + w["e"]) / 2 < t["e"]).lower()
+        r = f"IMG 0012 real ({'marcada' if comb['automatico'] else 'desmarcada'}) [{rot or 'única'}]"
+        confere(f"{r}: fala da cor chá e das amigas fica no vídeo", "essa cor aqui que eu escolhi" in f and "várias amigas" in f)
+        confere(f"{r}: 'Já garante' 1x só (a tentativa 'Já garante seu antes que só...' sai)", f.count("já garante") == 1)
+        confere(f"{r}: termina com a CTA", f.endswith("cor favorita esgote."))
+
+# IMG 0007 de verdade (ensaio de 23/12), opção desmarcada: a abertura "Falso e falso. Muito cuidado..." e a chamada
+# "Mas como o preço... Então aproveita... Aliás, eu vou tentar deixar, Se estiver aparecendo não dá bobeira..." (ela
+# só refez o FIM da chamada) ficam inteiras; as tentativas do fim saem (o editor já tira)
+TR7 = json.load(open(AQUI / "casos" / "img0007_real.json", encoding="utf-8"))
+DUR7 = 121.0
+PLANO7 = plano_de(TR7, DUR7)
+_, _, FR7 = ed.limpar(TR7)
+def _ach7(ini, fim):
+    fs = [f for f in FR7 if f["s"] >= ini - 0.1 and f["e"] <= fim + 0.1]
+    return {"s": fs[0]["s"], "e": fs[-1]["e"], "texto": " ".join(f["texto"] for f in fs)}
+_h7 = [_ach7(2.2, 7.4), _ach7(19.7, 30.8)]
+_c7 = [_ach7(90.8, 93.5), _ach7(113.9, 119.9)]
+for meio_ in (0, 3):
+    with mock.patch.object(M, "_detectar_hooks_ctas", lambda fr, d: ([dict(x) for x in _h7], [dict(x) for x in _c7], "ia")):
+        combos, hooks, ctas = M._combinacoes(PLANO7, FR7, {"automatico": False, "hooks": [], "ctas": []}, DUR7, meio=meio_)
+    for rot, hi, ci, tr in combos:
+        f = " ".join(w["w"] for t in tr for w in TR7["palavras"] if t["s"] <= (w["s"] + w["e"]) / 2 < t["e"]).lower()
+        r = f"IMG 0007 real desmarcada meio={meio_} [{rot or 'única'}]"
+        if not (hi is not None and hooks[hi].get("meio")):
+            confere(f"{r}: abre com 'Falso e falso. Muito cuidado...'", f.startswith("falso e falso. muito cuidado"))
+        confere(f"{r}: chamada inteira ('vive esgotando. Então aproveita... Aliás, eu vou tentar deixar, se estiver aparecendo não dá bobeira')",
+                "vive esgotando. então aproveita" in f and "tentar deixar, se estiver aparecendo não dá bobeira" in f)
+        confere(f"{r}: 'se estiver aparecendo' 1x e 'tá tão barato' 1x", f.count("se estiver aparecendo") == 1 and f.count("tá tão barato") == 1)
+    if meio_:
+        confere(f"IMG 0007 real desmarcada meio=3: versões com gancho do meio ({len(combos)})", len(combos) >= 2)
+        # refazer uma versão do meio (as filhas guardam o corte): sai a mesma
+        fixas = {"automatico": False, "modo": "todas", "unico": True, "tirar": hooks[0].get("tirar"),
+                 "hooks": [{"s": x["s"], "e": x["e"], "texto": x["texto"], **({"meio": True} if x.get("meio") else {})} for x in hooks],
+                 "ctas": [{"s": x["s"], "e": x["e"], "texto": x["texto"]} for x in ctas]}
+        for rot, hi, ci, tr in combos:
+            cb, _h, _c = M._combinacoes(PLANO7, FR7, fixas, DUR7, alvo=(hi, ci))
+            confere(f"IMG 0007 refazer [{rot}]: sai a mesma versão", len(cb) == 1 and cb[0][3] == tr)
 
 GANCHOS = [(0, "Gente, esse sérum deixou minha pele lisinha em uma semana."),
            (6.0, "Você não vai acreditar no que esse sérum fez com a minha pele."),
