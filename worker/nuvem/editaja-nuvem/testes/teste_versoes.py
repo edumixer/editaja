@@ -132,6 +132,23 @@ confere_versoes("IMG 0008 com ganchos do meio da IA", combos, hooks, ctas)
 confere(f"IMG 0008: 2 ganchos x 2 CTAs + 1 versão por gancho do meio ({len(combos)} versões)",
         len(combos) == 2 * 2 + len(meio))
 
+# opção "tem mais ganchos e CTAs / identificar sozinho" DESMARCADA (relato da Natana 23/12): 1 vídeo só, mas as
+# tentativas repetidas do gancho e da CTA não podem ficar todas no vídeo; fica a última de cada
+for meio_ in (0, 3):
+    combos, hooks, ctas = M._combinacoes(PLANO, FRASES, {"automatico": False, "hooks": [], "ctas": []}, DUR, meio=meio_)
+    normais = [cb for cb in combos if not (cb[1] is not None and hooks[cb[1]].get("meio"))]
+    confere(f"IMG 0008 opção desmarcada (meio={meio_}): 1 vídeo normal ({len(normais)})", len(normais) == 1)
+    for rot, hi, ci, tr in combos:
+        r = f"IMG 0008 opção desmarcada (meio={meio_}) [{rot or 'única'}]"
+        confere(f"{r}: 'Tá tão barato' 1x ({conta(tr, 'tá tão barato')})", conta(tr, "tá tão barato") == 1)
+        confere(f"{r}: CTA 1x ('não trabalha com muito estoque' = {conta(tr, 'não trabalha com muito estoque')})",
+                conta(tr, "não trabalha com muito estoque") == 1)
+        confere(f"{r}: 'sorte sua' (tentativa da CTA) não entra", conta(tr, "sorte sua") == 0)
+        confere(f"{r}: fica a ÚLTIMA CTA ('Como eu sei que...')", "chega bem rapidinho" in texto(tr[-2:]).lower())
+        confere(f"{r}: a apresentação inteira está lá",
+                all(conta(tr, x) == 1 for x in ("case de couro", "proteção contra raios", "modelo coringa",
+                                                "ainda assim ficou perfeito", "última comprinha")))
+
 # as listas que ficaram gravadas nas 10 versões de 09/12 (com os tempos antigos): refazer qualquer uma já sai certo
 ANTIGAS = {"automatico": False, "modo": "todas",
            "hooks": [{"s": 5.528, "e": 10.588, "texto": TR["frases"][0]["texto"]},

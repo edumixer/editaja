@@ -1198,12 +1198,20 @@ def _combinacoes(plano, frases, comb, duracao, deteccao=None, meio=0, surpresas=
     Ordem de cada versão: GANCHO (abre) + CORPO + CTA (fecha). O corpo é só o que está entre a zona de ganchos e a
     zona de CTAs (_zonas): tentativa de gancho/CTA nunca fica no meio do vídeo."""
     comb = comb or {}
-    if comb.get("automatico", True):
+    # opção "tem mais ganchos e CTAs / identificar sozinho" DESMARCADA e nada marcado à mão: a pessoa diz que o vídeo
+    # tem 1 gancho e 1 CTA. Mas ela pode ter gravado o gancho ou a CTA mais de uma vez (relato da Natana 23/12: "às
+    # vezes dá uns bugs e eu edito no TikTok"; no IMG 0008 as 3 tentativas do gancho e as 3 da CTA ficavam TODAS no
+    # vídeo, uma atrás da outra). Então acha as tentativas do mesmo jeito e fica a ÚLTIMA de cada: 1 vídeo só.
+    unico = not comb.get("automatico", True) and not (comb.get("hooks") or comb.get("ctas"))
+    if comb.get("automatico", True) or unico:
         if (deteccao or {}).get("status") == "pronta":
             hooks, ctas = _resolver(frases, deteccao.get("hooks")), _resolver(frases, deteccao.get("ctas"))
         else:
             hooks, ctas, _ = _detectar_hooks_ctas(frases, duracao)
         hooks, ctas = _normalizar(frases, hooks, ctas, duracao)
+        if unico:
+            hooks = [h for h in hooks if not h.get("meio")][-1:]
+            ctas = ctas[-1:]
     else:
         hooks, ctas = _resolver(frases, comb.get("hooks")), _resolver(frases, comb.get("ctas"))
     comuns = _radicais_comuns(frases)
