@@ -1240,7 +1240,11 @@ def _combinacoes(plano, frases, comb, duracao, deteccao=None, meio=0, surpresas=
         tr = (_faixa(plano["trechos"], h, duracao, rem, frases) if h else []) + corpo + (_faixa(plano["trechos"], c, duracao, rem, frases) if c else [])
         tr = _conferir_versao(tr, h, c, comuns, frases)
         dur = lambda xs: sum(t["e"] - t["s"] for t in xs)
-        if not hooks and not ctas or dur(tr) >= dur(plano["trechos"]) - 0.3 or dur(tr) < 0.5 * dur(plano["trechos"]):
+        # trava contra ganchos/CTAs mal achados que apagariam a apresentação: o vídeo não pode cair para menos da
+        # metade. Com a opção desmarcada a pessoa pode ter gravado MUITAS tentativas (IMG 4954: 6 aberturas e 5
+        # chamadas, 132 s -> 62 s): aí a trava é pelo CORPO, que tem de ficar inteiro (nunca menos de 30% do vídeo)
+        minimo = 0.3 if unico and corpo else 0.5
+        if not hooks and not ctas or dur(tr) >= dur(plano["trechos"]) - 0.3 or dur(tr) < minimo * dur(plano["trechos"]):
             return [(None, None, None, plano["trechos"])], hooks, ctas
         return [(None, None, None, _limpos(tr))], hooks, ctas
     todos_h = list(enumerate(hooks))

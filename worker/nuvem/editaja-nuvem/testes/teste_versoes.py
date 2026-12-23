@@ -149,6 +149,31 @@ for meio_ in (0, 3):
                 all(conta(tr, x) == 1 for x in ("case de couro", "proteção contra raios", "modelo coringa",
                                                 "ainda assim ficou perfeito", "última comprinha")))
 
+# IMG 4954 com a opção desmarcada (ensaio de 23/12 com a IA achando 6 aberturas e 5 chamadas): ficava o vídeo
+# INTEIRO de 132 s com todas as tentativas, porque a trava "não pode cair para menos da metade" desistia
+TR4 = json.load(open(AQUI / "casos" / "img4954_transcricao.json", encoding="utf-8"))
+DUR4 = 233.0
+PLANO4 = plano_de(TR4, DUR4)
+_, _, FRASES4 = ed.limpar(TR4)
+_h4 = [(2.4, 10.83), (25.28, 33.08), (38.11, 43.52), (53.33, 63.28), (67.21, 74.16)]
+_c4 = [(165.67, 173.08), (177.48, 186.43), (191.34, 201.05), (204.72, 220.75), (221.99, 231.92)]
+def _ach(lista):
+    return [{"s": a, "e": b, "texto": " ".join(f["texto"] for f in FRASES4 if f["s"] >= a - 0.2 and f["e"] <= b + 0.2)}
+            for a, b in lista]
+with mock.patch.object(M, "_detectar_hooks_ctas", lambda fr, d: (_ach(_h4), _ach(_c4), "ia")):
+    combos, hooks, ctas = M._combinacoes(PLANO4, FRASES4, {"automatico": False, "hooks": [], "ctas": []}, DUR4, meio=0)
+tr = combos[0][3]
+dur_v = sum(t["e"] - t["s"] for t in tr)
+dur_t = sum(t["e"] - t["s"] for t in PLANO4["trechos"])
+confere(f"IMG 4954 opção desmarcada: 1 vídeo ({len(combos)})", len(combos) == 1)
+confere(f"IMG 4954 opção desmarcada: tirou as tentativas ({dur_v:.0f}s de {dur_t:.0f}s)", dur_v < 0.7 * dur_t)
+confere("IMG 4954 opção desmarcada: 1 abertura só (a última)",
+        conta(tr, "que loucura é essa") == 0 and conta(tr, "espumando pela boca") == 1)
+confere("IMG 4954 opção desmarcada: 1 chamada só (a última)",
+        conta(tr, "chegou muito rápido") == 0 and conta(tr, "dá até medo") == 0 and conta(tr, "nem questiona") == 1)
+confere("IMG 4954 opção desmarcada: a apresentação inteira está lá",
+        all(conta(tr, x) >= 1 for x in ("detalhes no prateado", "vive esgotado")))
+
 # as listas que ficaram gravadas nas 10 versões de 09/12 (com os tempos antigos): refazer qualquer uma já sai certo
 ANTIGAS = {"automatico": False, "modo": "todas",
            "hooks": [{"s": 5.528, "e": 10.588, "texto": TR["frases"][0]["texto"]},
